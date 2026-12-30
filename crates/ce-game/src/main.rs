@@ -36,6 +36,9 @@ enum Command {
         /// For example "space down*2 right*12 e tab"
         #[arg(long, default_value = "")]
         keys: String,
+        /// Start in this zone (1 is the first) instead of at the title.
+        #[arg(long)]
+        zone: Option<usize>,
         /// Print the last frame.
         #[arg(long)]
         frame: bool,
@@ -51,8 +54,11 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let content = assets::content()?;
-    if let Some(Command::Headless { keys, frame, ansi, hash }) = cli.command {
+    if let Some(Command::Headless { keys, zone, frame, ansi, hash }) = cli.command {
         let mut app = App::new(content, cli.seed.unwrap_or(1));
+        if let Some(n) = zone {
+            headless::jump(&mut app, n)?;
+        }
         for key in headless::parse_keys(&keys)? {
             app.key(key);
         }

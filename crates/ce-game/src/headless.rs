@@ -8,7 +8,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::style::Color;
 
-use crate::app::App;
+use crate::app::{App, Screen};
 use crate::ui;
 
 /// "right*12 e tab" -> keys. Single characters stand for themselves.
@@ -37,6 +37,18 @@ pub fn parse_keys(text: &str) -> anyhow::Result<Vec<KeyCode>> {
         keys.extend(std::iter::repeat_n(key, count));
     }
     Ok(keys)
+}
+
+/// For looking at a zone without playing up to it.
+pub fn jump(app: &mut App, zone: usize) -> anyhow::Result<()> {
+    let at = zone.checked_sub(1).and_then(|z| {
+        let find = |glyph| app.world.content.find(z, glyph);
+        find('@').or_else(|| find('<')).map(|pos| (z, pos))
+    });
+    let Some((zone, pos)) = at else { bail!("there is no zone {zone}") };
+    (app.world.zone, app.world.pos) = (zone, pos);
+    app.screen = Screen::Play;
+    Ok(())
 }
 
 pub fn frame(app: &App) -> anyhow::Result<String> {

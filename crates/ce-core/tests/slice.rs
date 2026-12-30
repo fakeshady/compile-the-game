@@ -40,7 +40,13 @@ fn walk_to(w: &mut World, to: (i16, i16)) {
         if w.pos == to || w.mode != Mode::Explore {
             return;
         }
-        let next = w.path_step(w.pos, to, usize::MAX).expect("reachable");
+        // Fight whoever is adjacent; failing that head for the target, or for whoever blocks the way.
+        let foes: Vec<_> =
+            w.entities.iter().filter(|e| e.zone == w.zone && w.is_enemy(e.addr)).map(|e| e.pos).collect();
+        let near = |p: &(i16, i16)| p.0.abs_diff(w.pos.0) + p.1.abs_diff(w.pos.1) == 1;
+        let goals = foes.iter().copied().filter(near).chain([to]).chain(foes.iter().copied());
+        let next = goals.into_iter().find_map(|at| w.path_step(w.pos, at, usize::MAX));
+        let next = next.expect("a way forward");
         let dir = match (next.0 - w.pos.0, next.1 - w.pos.1) {
             (0, -1) => Dir::Up,
             (0, 1) => Dir::Down,
@@ -53,7 +59,7 @@ fn walk_to(w: &mut World, to: (i16, i16)) {
             return;
         }
     }
-    panic!("never arrived at {to:?}");
+    panic!("never arrived at {to:?} from {:?} in zone {}", w.pos, w.zone);
 }
 
 fn meet(w: &mut World, id: &str) {
@@ -356,4 +362,60 @@ fn fights_are_neither_free_nor_hopeless() {
     }
     assert!(win_rate("undertaker", 6) <= 40, "the boss should need more than attacking");
     assert!(win_rate("undertaker", 18) >= 60, "the goose should be worth it");
+}
+
+/// Walks somewhere, fighting whatever objects and drinking when hurt.
+fn journey(w: &mut World, to: (i16, i16), fountain: Option<(i16, i16)>) {
+    let zone = w.zone;
+    for _ in 0..400 {
+        match &w.mode {
+            Mode::Combat(_) => {
+                w.step(Intent::Attack);
+            }
+            Mode::Menu(_) => {
+                w.step(Intent::Choose(1)); // ATK, at probate
+            }
+            Mode::Explore if w.pos == to || w.zone != zone => return,
+            Mode::Explore => {
+                let thirsty = w.estate.effective(w.hero, Slot::Hp) < 20;
+                match fountain.filter(|_| thirsty) {
+                    Some((x, y)) if w.pos == (x, y) => {
+                        w.step(Intent::Move(Dir::Down));
+                    }
+                    Some(f) => walk_to(w, f),
+                    None => walk_to(w, to),
+                }
+            }
+            Mode::Escheat => panic!("the bot ran out of heirs"),
+        }
+    }
+    panic!("never reached {to:?} in zone {zone}");
+}
+
+#[test]
+fn a_bot_can_get_from_the_title_to_a_dead_undertaker() {
+    for seed in 0..10 {
+        let mut w = world(seed);
+        meet(&mut w, "goose");
+        journey(&mut w, RING, None);
+        journey(&mut w, (40, 12), None);
+        assert_eq!(w.zone, 1);
+        journey(&mut w, (43, 7), Some((21, 5)));
+        assert_eq!(w.zone, 2);
+        let boss = addr(&w, "undertaker");
+        for _ in 0..7 {
+            if !w.estate.is_living(boss) {
+                break;
+            }
+            journey(&mut w, (22, 4), Some((22, 9)));
+            w.step(Intent::Move(Dir::Up));
+            w.step(Intent::Move(Dir::Up));
+            while matches!(w.mode, Mode::Combat(_)) {
+                w.step(Intent::Attack);
+            }
+        }
+        assert!(!w.estate.is_living(boss), "seed {seed}: the Undertaker won");
+        assert!(matches!(&w.mode, Mode::Menu(m) if m.kind == MenuKind::LevelUp));
+        println!("seed {seed}: boss beaten by heir {}", w.heir);
+    }
 }

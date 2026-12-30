@@ -354,8 +354,13 @@ impl World {
                 if next == from {
                     return (d < limit).then_some(at);
                 }
-                let open =
-                    self.content.walkable(self.zone, next) && self.entity_at(self.zone, next).is_none();
+                // The hero can trade places with followers and the dead. Nobody else can.
+                let blocked = self.entity_at(self.zone, next).is_some_and(|i| {
+                    let e = &self.entities[i];
+                    let steps_aside = e.kind == Kind::Corpse || (e.kind == Kind::Resident && e.tracking);
+                    from != self.pos || !steps_aside
+                });
+                let open = self.content.walkable(self.zone, next) && !blocked;
                 if open && !dist.contains_key(&next) {
                     dist.insert(next, d + 1);
                     queue.push_back(next);
