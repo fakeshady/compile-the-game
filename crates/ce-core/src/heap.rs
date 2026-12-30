@@ -19,6 +19,12 @@ pub const ITEMS: Region = Region {
 };
 pub const ROM_BASE: u16 = 0x0F00;
 
+pub const CANARY: u16 = 0xBEEF;
+pub const GOLD_OFFSET: u16 = 0x0C;
+pub const CANARY_OFFSET: u16 = 0x0E;
+pub const BAG_SLOTS: u16 = 8;
+
+const BAG: u16 = 0x10;
 const PTR_TABLE: u16 = 0x04; // offset of the six stat pointers in an actor record
 const PINS: u16 = 0x02; // offset of the flags word; bits 0..=5 are pins
 
@@ -92,6 +98,19 @@ impl Default for Heap {
 }
 
 impl Heap {
+    /// An empty estate with `text` burned into the read-only page.
+    pub fn with_rom(text: &str) -> Self {
+        let mut heap = Self::default();
+        let base = ROM_BASE as usize;
+        let len = text.len().min(HEAP_SIZE - base);
+        heap.bytes[base..base + len].copy_from_slice(&text.as_bytes()[..len]);
+        heap
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn check(at: Addr) -> Result<usize, Fault> {
         match at.0 {
             a if a < ACTORS.base || a as usize + 1 >= HEAP_SIZE => Err(Fault::Unmapped(a)),
@@ -136,6 +155,31 @@ impl Heap {
     pub fn set_stat(&mut self, actor: Addr, slot: Slot, value: i16) -> Result<(), Fault> {
         let cell = self.ptr(actor, slot)?;
         self.write(cell, value as u16)
+    }
+
+    pub fn flags(&self, actor: Addr) -> Result<u16, Fault> {
+        self.read(Addr(actor.0 + PINS))
+    }
+
+    pub fn set_flags(&mut self, actor: Addr, flags: u16) -> Result<(), Fault> {
+        self.write(Addr(actor.0 + PINS), flags)
+    }
+
+    pub fn set_pin(&mut self, actor: Addr, slot: Slot, on: bool) -> Result<(), Fault> {
+        let bit = 1 << slot as u16;
+        let flags = self.flags(actor)?;
+        self.set_flags(actor, if on { flags | bit } else { flags & !bit })
+    }
+
+    /// Bag pointer `n` (0..BAG_SLOTS). `Addr::NULL` means the pocket is empty.
+    pub fn bag(&self, actor: Addr, n: u16) -> Result<Addr, Fault> {
+        assert!(n < BAG_SLOTS, "bag slot out of range");
+        self.read(Addr(actor.0 + BAG + 2 * n)).map(Addr)
+    }
+
+    pub fn set_bag(&mut self, actor: Addr, n: u16, item: Addr) -> Result<(), Fault> {
+        assert!(n < BAG_SLOTS, "bag slot out of range");
+        self.write(Addr(actor.0 + BAG + 2 * n), item.0)
     }
 
     pub fn is_pinned(&self, actor: Addr, slot: Slot) -> Result<bool, Fault> {

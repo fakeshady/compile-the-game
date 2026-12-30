@@ -10,3 +10,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+rand_pcg.workspace = true
