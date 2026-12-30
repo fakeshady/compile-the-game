@@ -1,0 +1,28 @@
+---
+source: crates/ce-game/src/headless.rs
+expression: "play(&format!(\"{TO_GOOSE} {GOOSE_TO_RING} .*70 1\"))"
+---
+ COMBAT  round 1                                            Cycles [###---] 3/6
++----------------------------------------------+-- PEEK: PROCESS SERVER -------+
+|                                              |                               |
+|      .-----.                                 | slot   theirs      yours      |
+|      | o_o |      HP [##########] 18/18      | HP     07D0=  18   0700=  30  |
+|      '--+--'                                 | MAXHP  07D2=  18   0702=  30  |
+|     /|SERVED|\    intent: SUBPOENA (atk 7)   | ATK    07D4=   7   0724=  18  |
+|      |______|                                | DEF    07D6=   1   0706=   2  |
+|       /    \                                 | WIT    07D8=   4   0708=   5  |
+|                                              | LUCK   07DA=   2   070A=   5  |
+|  you  HP [##########] 30/30                  |                               |
+|                                              |                               |
+|  [a] ATTACK        [d] DEFEND                | SWAP trades one row, for good.|
+|  [1] PEEK   1cyc   [2] PIN    2cyc           | ^ is pinned: cannot be traded.|
+|  [3] SWAP   3cyc   [i] ITEM                  | HP is never for sale.         |
+|  [f] FLEE                                    |                               |
+|                                              |                               |
++----------------------------------------------+-------------------------------+
+  > You put on the Next-of-Kin Ring. It fits. That is the worst part.
+  ! LEAK: your ATK was exchanged with GOOSE's. 6 -> 18
+  > The front door opens. Someone has a document for you.
+  > PROCESS SERVER would like a word.
+  > You read them like a register.
+ choose an action   Tab memory  F1 help

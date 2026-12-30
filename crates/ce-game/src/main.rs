@@ -1,79 +1,92 @@
+mod app;
+mod assets;
 mod audio;
+mod headless;
+mod ui;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::symbols::border;
-use ratatui::widgets::{Block, Paragraph};
+use clap::{Parser, Subcommand};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
-/// House style: every glyph we draw is printable 7-bit ASCII.
-const ASCII: border::Set = border::Set {
-    top_left: "+",
-    top_right: "+",
-    bottom_left: "+",
-    bottom_right: "+",
-    vertical_left: "|",
-    vertical_right: "|",
-    horizontal_top: "-",
-    horizontal_bottom: "-",
-};
+use crate::app::App;
+use crate::audio::Audio;
 
-fn draw(frame: &mut Frame) {
-    let body = Paragraph::new(
-        "error[E0106]: missing lifetime specifier\n\n  press q to decline the inheritance",
-    );
-    frame.render_widget(
-        body.block(
-            Block::bordered()
-                .border_set(ASCII)
-                .title(" COMPILE ERROR: INHERITANCE "),
-        ),
-        frame.area(),
-    );
+#[derive(Parser)]
+#[command(name = "ce-game", about = "Compile Error: Inheritance. A dark comedy RPG about pointers.")]
+struct Cli {
+    /// Play a fixed seed instead of a random one.
+    #[arg(long, global = true)]
+    seed: Option<u64>,
+    /// No sound.
+    #[arg(long)]
+    mute: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run without a terminal, for tests and agents.
+    Headless {
+        /// For example "space down*2 right*12 e tab"
+        #[arg(long, default_value = "")]
+        keys: String,
+        /// Print the last frame.
+        #[arg(long)]
+        frame: bool,
+        /// Print the state hash.
+        #[arg(long)]
+        hash: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
-    let audio = audio::Audio::open(
-        ce_synth::Song::parse(112, include_str!("../assets/music/title.trk"))
-            .map_err(anyhow::Error::msg)?,
-    );
-    // `run` enters raw mode + the alternate screen and restores both, even on panic.
+    let cli = Cli::parse();
+    let content = assets::content()?;
+    if let Some(Command::Headless { keys, frame, hash }) = cli.command {
+        let mut app = App::new(content, cli.seed.unwrap_or(1));
+        for key in headless::parse_keys(&keys)? {
+            app.key(key);
+        }
+        if frame {
+            print!("{}", headless::frame(&app)?);
+        }
+        if hash {
+            println!("{:016x}", app.world.state_hash());
+        }
+        return Ok(());
+    }
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let app = App::new(content, cli.seed.unwrap_or(clock));
+    let song = ce_synth::Song::parse(112, assets::TITLE_SONG).map_err(anyhow::Error::msg)?;
+    let audio = (!cli.mute).then(|| Audio::open(song));
+    run(app, audio)
+}
+
+fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
+    // `run` enters raw mode and the alternate screen, and restores both even on panic.
     ratatui::run(|terminal| {
-        loop {
-            terminal.draw(draw)?;
+        let mut dirty = true;
+        while !app.done {
+            if dirty {
+                terminal.draw(|f| ui::draw(f, &app))?;
+            }
+            dirty = app.tick();
             if !event::poll(Duration::from_millis(33))? {
                 continue;
             }
-            // Windows reports key release events too; ignoring them prevents double input.
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                match key.code {
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char(c) => audio.set_corruption(c.to_digit(10).unwrap_or(0) as u8),
-                    _ => {}
-                }
+            match event::read()? {
+                // Windows reports key releases too; acting on them would double every key.
+                Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key.code),
+                Event::Resize(..) => {}
+                _ => continue,
+            }
+            dirty = true;
+            if let Some(audio) = &audio {
+                audio.set_corruption(app.leaks());
             }
         }
+        Ok(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    #[test]
-    fn title_renders_headless() {
-        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(draw).unwrap();
-        let cells = t.backend().buffer().content();
-        let text: String = cells.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("missing lifetime specifier"));
-        assert!(
-            text.bytes().all(|b| (0x20..0x7f).contains(&b)),
-            "non-ASCII glyph on screen"
-        );
-    }
 }

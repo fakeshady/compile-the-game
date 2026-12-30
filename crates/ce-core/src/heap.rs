@@ -2,21 +2,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const HEAP_SIZE: usize = 0x1000;
-pub const ACTORS: Region = Region {
-    base: 0x0100,
-    stride: 0x20,
-    count: 48,
-};
-pub const BLOCKS: Region = Region {
-    base: 0x0700,
-    stride: 0x10,
-    count: 48,
-};
-pub const ITEMS: Region = Region {
-    base: 0x0A00,
-    stride: 0x10,
-    count: 64,
-};
+pub const ACTORS: Region = Region { base: 0x0100, stride: 0x20, count: 48 };
+pub const BLOCKS: Region = Region { base: 0x0700, stride: 0x10, count: 48 };
+pub const ITEMS: Region = Region { base: 0x0A00, stride: 0x10, count: 64 };
 pub const ROM_BASE: u16 = 0x0F00;
 
 pub const CANARY: u16 = 0xBEEF;
@@ -62,14 +50,7 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 6] = [
-        Slot::Hp,
-        Slot::MaxHp,
-        Slot::Atk,
-        Slot::Def,
-        Slot::Wit,
-        Slot::Luck,
-    ];
+    pub const ALL: [Slot; 6] = [Slot::Hp, Slot::MaxHp, Slot::Atk, Slot::Def, Slot::Wit, Slot::Luck];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -91,9 +72,7 @@ pub struct Heap {
 
 impl Default for Heap {
     fn default() -> Self {
-        Self {
-            bytes: vec![0; HEAP_SIZE],
-        }
+        Self { bytes: vec![0; HEAP_SIZE] }
     }
 }
 
@@ -239,8 +218,7 @@ mod tests {
         h.set_ptr(hero, Slot::Luck, Addr::NULL).unwrap();
         assert_eq!(h.stat(hero, Slot::Luck), Err(Fault::Unmapped(0)));
         assert_eq!(h.write(Addr(ROM_BASE), 1), Err(Fault::ReadOnly(ROM_BASE)));
-        h.write(Addr(baker.0 + PINS), 1 << Slot::Atk as u16)
-            .unwrap();
+        h.write(Addr(baker.0 + PINS), 1 << Slot::Atk as u16).unwrap();
         assert_eq!(h.swap_ptr(hero, baker, Slot::Atk), Err(Fault::Pinned));
     }
 

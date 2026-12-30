@@ -1,0 +1,22 @@
+[
+    (name: "The Reading Room", title: "E0106: missing lifetime specifier",
+     map: "reading_room",
+     things: {
+        'E': Actor("executor"), 'M': Actor("mourner"), 'G': Actor("goose"),
+        '*': Item("kin_ring"), '>': Exit(1, '<'),
+        '?': Sign("CERTIFICATE. Name: Mallory Heap. Cause: missing lifetime specifier."),
+     },
+     arrival: "The office smells of lilies and toner. You are the only one who dressed up.",
+     after_leak: Some(("process_server", '>', "The front door opens. Someone has a document for you."))),
+    (name: "Heapsborough", title: "E0499: cannot borrow as mutable more than once at a time",
+     map: "heapsborough",
+     things: {
+        '<': Exit(0, '>'), 'B': Actor("baker"), 'N': Actor("notary"), 'P': Actor("postmistress"),
+        'R': Actor("reverend"), 'C': Actor("cousin"), 'O': Actor("orphan"),
+        'Z': Actor("zombie_process"), 'z': Actor("zombie_process"), 'Y': Actor("process_server"),
+        '1': Item("spoon"), '2': Item("raffle_ticket"), '3': Item("null_urn"),
+        '4': Item("joint_account"), '5': Item("off_by_one"), '6': Item("biscuit"),
+        'S': Sign("THE STACK. Closed for mourning. Last in will be first out."),
+     },
+     arrival: "Heapsborough, population 4096, most of it alignment padding."),
+]

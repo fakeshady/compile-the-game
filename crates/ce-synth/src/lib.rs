@@ -48,15 +48,7 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(wave: Wave, gain: f32, decay: f32) -> Self {
-        Self {
-            wave,
-            hz: 0.0,
-            gain,
-            decay,
-            phase: 0.0,
-            env: 0.0,
-            lfsr: 1,
-        }
+        Self { wave, hz: 0.0, gain, decay, phase: 0.0, env: 0.0, lfsr: 1 }
     }
 
     pub fn trigger(&mut self, hz: f32) {
@@ -126,24 +118,15 @@ impl Song {
                 .map(|c| match c {
                     "---" => Ok(Cell::Rest),
                     "..." => Ok(Cell::Hold),
-                    _ => note_hz(c)
-                        .map(Cell::Note)
-                        .ok_or(format!("line {}: bad note `{c}`", n + 1)),
+                    _ => note_hz(c).map(Cell::Note).ok_or(format!("line {}: bad note `{c}`", n + 1)),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.push(
-                cells
-                    .try_into()
-                    .map_err(|_| format!("line {}: need 4 columns", n + 1))?,
-            );
+            rows.push(cells.try_into().map_err(|_| format!("line {}: need 4 columns", n + 1))?);
         }
         if rows.is_empty() || bpm == 0 {
             return Err("empty song or zero bpm".into());
         }
-        Ok(Self {
-            rows,
-            samples_per_row: SAMPLE_RATE * 60 / bpm / 4,
-        })
+        Ok(Self { rows, samples_per_row: SAMPLE_RATE * 60 / bpm / 4 })
     }
 
     pub fn loop_samples(&self) -> usize {
@@ -167,13 +150,7 @@ impl Player {
             Voice::new(Wave::Triangle, 0.30, 1.2),
             Voice::new(Wave::Noise, 0.10, 14.0),
         ];
-        Self {
-            song,
-            voices,
-            row: 0,
-            tick: 0,
-            corruption: 0,
-        }
+        Self { song, voices, row: 0, tick: 0, corruption: 0 }
     }
 
     /// 0..=6: how many of the hero's six stat pointers are not their own.
@@ -208,13 +185,7 @@ impl Iterator for Player {
             self.row = (self.row + 1) % self.song.rows.len();
         }
         self.tick = (self.tick + 1) % self.song.samples_per_row;
-        Some(
-            self.voices
-                .iter_mut()
-                .map(Voice::next_sample)
-                .sum::<f32>()
-                .clamp(-1.0, 1.0),
-        )
+        Some(self.voices.iter_mut().map(Voice::next_sample).sum::<f32>().clamp(-1.0, 1.0))
     }
 }
 
@@ -255,11 +226,6 @@ mod tests {
 
     #[test]
     fn errors_name_the_line() {
-        assert!(
-            Song::parse(120, "C-4 --- ---")
-                .err()
-                .unwrap()
-                .contains("line 1")
-        );
+        assert!(Song::parse(120, "C-4 --- ---").err().unwrap().contains("line 1"));
     }
 }

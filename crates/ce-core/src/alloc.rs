@@ -14,10 +14,7 @@ pub struct Alloc {
 
 impl Default for Alloc {
     fn default() -> Self {
-        Self {
-            free: (0..ACTORS.count).rev().collect(),
-            ever_used: vec![false; ACTORS.count as usize],
-        }
+        Self { free: (0..ACTORS.count).rev().collect(), ever_used: vec![false; ACTORS.count as usize] }
     }
 }
 

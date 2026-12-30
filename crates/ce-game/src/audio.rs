@@ -17,8 +17,7 @@ impl Iterator for ChipSource {
     fn next(&mut self) -> Option<f32> {
         // Audio callback: no locks, no allocation, no I/O. Poll control state every 256 samples.
         if self.n.is_multiple_of(256) {
-            self.player
-                .set_corruption(self.corruption.load(Ordering::Relaxed));
+            self.player.set_corruption(self.corruption.load(Ordering::Relaxed));
         }
         self.n = self.n.wrapping_add(1);
         self.player.next()
@@ -51,17 +50,10 @@ impl Audio {
         let corruption = Arc::new(AtomicU8::new(0));
         let sink = DeviceSinkBuilder::open_default_sink().ok().map(|mut sink| {
             sink.log_on_drop(false); // otherwise rodio prints over the TUI on exit
-            sink.mixer().add(ChipSource {
-                player: Player::new(song),
-                corruption: corruption.clone(),
-                n: 0,
-            });
+            sink.mixer().add(ChipSource { player: Player::new(song), corruption: corruption.clone(), n: 0 });
             sink
         });
-        Self {
-            corruption,
-            _sink: sink,
-        }
+        Self { corruption, _sink: sink }
     }
 
     pub fn set_corruption(&self, leaked: u8) {

@@ -3,13 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::alloc::Alloc;
-use crate::heap::{
-    ACTORS, Addr, BAG_SLOTS, BLOCKS, CANARY, CANARY_OFFSET, Fault, GOLD_OFFSET, Heap, Slot,
-};
+use crate::heap::{ACTORS, Addr, BAG_SLOTS, BLOCKS, CANARY, CANARY_OFFSET, Fault, GOLD_OFFSET, Heap, Slot};
 
 pub const ZOMBIE: u16 = 1 << 6;
 pub const DEAD: u16 = 1 << 7;
 pub const BOSS: u16 = 1 << 8;
+/// Has already used its one free resurrection.
+pub const REVIVED: u16 = 1 << 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
@@ -39,10 +39,7 @@ pub fn index_of(actor: Addr) -> u16 {
 
 impl Estate {
     pub fn with_will(will: &str) -> Self {
-        Self {
-            heap: Heap::with_rom(will),
-            alloc: Alloc::default(),
-        }
+        Self { heap: Heap::with_rom(will), alloc: Alloc::default() }
     }
 
     /// `None` when the estate is full. Overwrites whatever the last tenant left behind.
@@ -53,9 +50,7 @@ impl Estate {
         let write = |heap: &mut Heap| -> Result<(), Fault> {
             heap.write(actor, archetype)?;
             heap.set_flags(actor, flags)?;
-            let values = [
-                stats.hp, stats.hp, stats.atk, stats.def, stats.wit, stats.luck,
-            ];
+            let values = [stats.hp, stats.hp, stats.atk, stats.def, stats.wit, stats.luck];
             for (slot, value) in Slot::ALL.into_iter().zip(values) {
                 heap.set_ptr(actor, slot, home(index, slot))?;
                 heap.set_stat(actor, slot, value)?;
@@ -87,17 +82,11 @@ impl Estate {
     }
 
     pub fn is_living(&self, actor: Addr) -> bool {
-        self.alloc.is_live(index_of(actor))
-            && self
-                .heap
-                .flags(actor)
-                .is_ok_and(|f| f & (ZOMBIE | DEAD) == 0)
+        self.alloc.is_live(index_of(actor)) && self.heap.flags(actor).is_ok_and(|f| f & (ZOMBIE | DEAD) == 0)
     }
 
     pub fn living(&self) -> impl Iterator<Item = Addr> + '_ {
-        (0..ACTORS.count)
-            .map(|n| ACTORS.addr(n))
-            .filter(|&a| self.is_living(a))
+        (0..ACTORS.count).map(|n| ACTORS.addr(n)).filter(|&a| self.is_living(a))
     }
 
     pub fn last_grave(&self) -> Option<u16> {
@@ -106,8 +95,11 @@ impl Estate {
 
     /// How many stat slots do not point at the actor's own matching cell (0..=6).
     pub fn leak_count(&self, actor: Addr) -> u8 {
-        let foreign = |s: &Slot| self.heap.ptr(actor, *s) != Ok(home(index_of(actor), *s));
-        Slot::ALL.iter().filter(|s| foreign(s)).count() as u8
+        Slot::ALL.iter().filter(|&&s| self.is_foreign(actor, s)).count() as u8
+    }
+
+    pub fn is_foreign(&self, actor: Addr, slot: Slot) -> bool {
+        self.heap.ptr(actor, slot) != Ok(home(index_of(actor), slot))
     }
 
     /// Whose stat block a cell lies in, whether or not they are still around.
@@ -115,6 +107,21 @@ impl Estate {
         let offset = cell.0.checked_sub(BLOCKS.base)?;
         let index = offset / BLOCKS.stride;
         (index < BLOCKS.count).then(|| ACTORS.addr(index))
+    }
+
+    /// Points a slot back at the actor's own block, along with anyone who was squatting there.
+    /// Returns the squatters. Nobody is handed back an HP below 1.
+    pub fn restore(&mut self, actor: Addr, slot: Slot) -> Result<Vec<Addr>, Fault> {
+        let cell = home(index_of(actor), slot);
+        let squatters: Vec<Addr> =
+            self.living().filter(|&a| a != actor && self.heap.ptr(a, slot) == Ok(cell)).collect();
+        for &a in squatters.iter().chain([&actor]) {
+            self.heap.set_ptr(a, slot, home(index_of(a), slot))?;
+            if slot == Slot::Hp && self.heap.stat(a, slot)? < 1 {
+                self.heap.set_stat(a, slot, 1)?;
+            }
+        }
+        Ok(squatters)
     }
 
     /// Gold is by value: read from the actor's own block, never through a pointer.
@@ -148,14 +155,7 @@ impl Estate {
 mod tests {
     use super::*;
 
-    const S: Stats = Stats {
-        hp: 10,
-        atk: 6,
-        def: 2,
-        wit: 5,
-        luck: 5,
-        gold: 12,
-    };
+    const S: Stats = Stats { hp: 10, atk: 6, def: 2, wit: 5, luck: 5, gold: 12 };
 
     #[test]
     fn a_new_actor_owns_everything_it_reads() {

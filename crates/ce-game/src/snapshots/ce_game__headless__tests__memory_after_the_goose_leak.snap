@@ -1,0 +1,28 @@
+---
+source: crates/ce-game/src/headless.rs
+expression: "play(&format!(\"{TO_GOOSE} {GOOSE_TO_RING} tab\"))"
+---
+ MEMORY  page 07  STAT BLOCKS                                   [ ] = yours
+--------------------------------------------------------------------------------
+ 0700: [001E][001E] 0006 [0002][0005][0005] 000C  BEEF   you
+ 0710:  0028  0028  0005  0006  0014  0005  0384  BEEF   MR. THREAD
+ 0720:  0009  0009 >0012< 0000  0001  0003  0000  BEEF   GOOSE
+ 0730:  0010  0010  0003  0001  0009  0004  0014  BEEF   MOURNER
+ 0740:  0016  0016  0003  0001  0008  001E  003C  BEEF   BESS
+ 0750:  001C  001C  0006  0002  0005  0005  000C  BEEF   COUSIN COPY
+ 0760:  001E  001E  0002  000F  000E  0005  0190  BEEF   NOTARY
+ 0770:  0008  0008  0002  0000  0010  0001  0001  BEEF   ORPHAN #47
+ 0780:  0014  0014  0004  0003  000C  000C  002D  BEEF   POSTMISTRESS
+ 0790:  002D  002D  0009  0009  0009  0009  0009  BEEF   REV. ROOT
+ 07A0:  0012  0012  0007  0001  0004  0002  0009  BEEF   PROCESS SERVER
+ 07B0:  000E  000E  0005  0000  0001  0000  0006  BEEF   ZOMBIE PROCESS
+ 07C0:  000E  000E  0005  0000  0001  0000  0006  BEEF   ZOMBIE PROCESS
+ 07D0:  0012  0012  0007  0001  0004  0002  0009  BEEF   PROCESS SERVER
+ 07E0:  0000  0000  0000  0000  0000  0000  0000  0000   (vacant)
+ 07F0:  0000  0000  0000  0000  0000  0000  0000  0000   (vacant)
+--------------------------------------------------------------------------------
+        HP    MAX   ATK   DEF   WIT   LUCK  GOLD  CANARY
+ 0724 = 0012h = 18
+ Read by: you (ATK)
+
+ arrows move  PgUp/PgDn page  Enter follow pointer  Tab close

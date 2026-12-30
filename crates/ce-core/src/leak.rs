@@ -53,9 +53,8 @@ pub fn apply(
     if !op.is_allowed() {
         return Ok(Outcome::Fizzled);
     }
-    let healthy = |&t: &Addr| {
-        t != hero && estate.is_living(t) && estate.heap.stat(t, Slot::Hp).is_ok_and(|hp| hp >= 1)
-    };
+    let healthy =
+        |&t: &Addr| t != hero && estate.is_living(t) && estate.heap.stat(t, Slot::Hp).is_ok_and(|hp| hp >= 1);
     let target = target.filter(healthy);
     let outcome = match op {
         LeakOp::Swap(slot) => with_target(estate, slot, hero, target, trade)?,
@@ -122,12 +121,7 @@ fn repoint(e: &mut Estate, slot: Slot, hero: Addr, to: Addr) -> Result<Outcome, 
     Ok(Outcome::Leaked(Some(slot)))
 }
 
-fn swap_bags(
-    e: &mut Estate,
-    hero: Addr,
-    target: Option<Addr>,
-    rng: &mut impl Rng,
-) -> Result<Outcome, Fault> {
+fn swap_bags(e: &mut Estate, hero: Addr, target: Option<Addr>, rng: &mut impl Rng) -> Result<Outcome, Fault> {
     let mut full = Vec::new();
     for n in 0..BAG_SLOTS {
         if e.heap.bag(hero, n)? != Addr::NULL {
@@ -153,22 +147,8 @@ mod tests {
     use rand::SeedableRng;
     use rand_pcg::Pcg32;
 
-    const HERO: Stats = Stats {
-        hp: 30,
-        atk: 6,
-        def: 2,
-        wit: 5,
-        luck: 5,
-        gold: 12,
-    };
-    const GOOSE: Stats = Stats {
-        hp: 9,
-        atk: 18,
-        def: 0,
-        wit: 1,
-        luck: 3,
-        gold: 0,
-    };
+    const HERO: Stats = Stats { hp: 30, atk: 6, def: 2, wit: 5, luck: 5, gold: 12 };
+    const GOOSE: Stats = Stats { hp: 9, atk: 18, def: 0, wit: 1, luck: 3, gold: 0 };
 
     fn scene() -> (Estate, Addr, Addr, Pcg32) {
         let mut e = Estate::default();
@@ -214,10 +194,7 @@ mod tests {
         let op = LeakOp::Drift(Slot::Luck);
         apply(&mut e, op, hero, None, &mut rng).unwrap();
         assert_eq!(e.heap.stat(hero, Slot::Luck), Ok(12));
-        assert_eq!(
-            apply(&mut e, op, hero, None, &mut rng),
-            Ok(Outcome::Fizzled)
-        );
+        assert_eq!(apply(&mut e, op, hero, None, &mut rng), Ok(Outcome::Fizzled));
     }
 
     #[test]
@@ -241,16 +218,9 @@ mod tests {
     #[test]
     fn hp_can_never_be_left_pointing_nowhere() {
         let (mut e, hero, goose, mut rng) = scene();
-        for op in [
-            LeakOp::Dangle(Slot::Hp),
-            LeakOp::Drift(Slot::Hp),
-            LeakOp::Null(Slot::Hp),
-        ] {
+        for op in [LeakOp::Dangle(Slot::Hp), LeakOp::Drift(Slot::Hp), LeakOp::Null(Slot::Hp)] {
             assert!(!op.is_allowed());
-            assert_eq!(
-                apply(&mut e, op, hero, Some(goose), &mut rng),
-                Ok(Outcome::Fizzled)
-            );
+            assert_eq!(apply(&mut e, op, hero, Some(goose), &mut rng), Ok(Outcome::Fizzled));
         }
         assert_eq!(e.leak_count(hero), 0);
     }
@@ -259,14 +229,9 @@ mod tests {
     fn pins_block_from_either_side() {
         for pin_hero in [true, false] {
             let (mut e, hero, goose, mut rng) = scene();
-            e.heap
-                .set_pin(if pin_hero { hero } else { goose }, Slot::Atk, true)
-                .unwrap();
+            e.heap.set_pin(if pin_hero { hero } else { goose }, Slot::Atk, true).unwrap();
             for op in [LeakOp::Swap(Slot::Atk), LeakOp::Alias(Slot::Atk)] {
-                assert_eq!(
-                    apply(&mut e, op, hero, Some(goose), &mut rng),
-                    Ok(Outcome::Blocked)
-                );
+                assert_eq!(apply(&mut e, op, hero, Some(goose), &mut rng), Ok(Outcome::Blocked));
             }
             assert_eq!(e.leak_count(hero), 0);
         }
@@ -276,19 +241,10 @@ mod tests {
     fn invalid_targets_fizzle() {
         let (mut e, hero, goose, mut rng) = scene();
         let op = LeakOp::Swap(Slot::Atk);
-        assert_eq!(
-            apply(&mut e, op, hero, None, &mut rng),
-            Ok(Outcome::Fizzled)
-        );
-        assert_eq!(
-            apply(&mut e, op, hero, Some(hero), &mut rng),
-            Ok(Outcome::Fizzled)
-        );
+        assert_eq!(apply(&mut e, op, hero, None, &mut rng), Ok(Outcome::Fizzled));
+        assert_eq!(apply(&mut e, op, hero, Some(hero), &mut rng), Ok(Outcome::Fizzled));
         e.heap.set_stat(goose, Slot::Hp, 0).unwrap();
-        assert_eq!(
-            apply(&mut e, op, hero, Some(goose), &mut rng),
-            Ok(Outcome::Fizzled)
-        );
+        assert_eq!(apply(&mut e, op, hero, Some(goose), &mut rng), Ok(Outcome::Fizzled));
     }
 
     #[test]
@@ -302,10 +258,7 @@ mod tests {
     #[test]
     fn targeting_is_nearest_then_lowest_address() {
         let (a, b, c) = (Addr(0x120), Addr(0x140), Addr(0x160));
-        assert_eq!(
-            nearest((0, 0), [(c, (1, 1)), (b, (2, 0)), (a, (5, 0))]),
-            Some(b)
-        );
+        assert_eq!(nearest((0, 0), [(c, (1, 1)), (b, (2, 0)), (a, (5, 0))]), Some(b));
         assert_eq!(nearest((0, 0), []), None);
     }
 
@@ -325,19 +278,11 @@ mod tests {
         while e.spawn(1, GOOSE, 0).is_some() {}
         for step in 0..10_000 {
             let residents: Vec<Addr> = e.living().filter(|&a| a != hero).collect();
-            let someone =
-                (!residents.is_empty()).then(|| residents[rng.random_range(0..residents.len())]);
+            let someone = (!residents.is_empty()).then(|| residents[rng.random_range(0..residents.len())]);
             let slot = Slot::ALL[rng.random_range(0..6)];
             match rng.random_range(0..10) {
                 0 | 1 => {
-                    e.spawn(
-                        2,
-                        Stats {
-                            hp: rng.random_range(1..60),
-                            ..GOOSE
-                        },
-                        0,
-                    );
+                    e.spawn(2, Stats { hp: rng.random_range(1..60), ..GOOSE }, 0);
                 }
                 2 | 3 => {
                     let victim = someone.unwrap_or(hero);
@@ -350,9 +295,7 @@ mod tests {
                 }
                 5 => {
                     let item = ITEMS.addr(rng.random_range(0..ITEMS.count));
-                    e.heap
-                        .set_bag(hero, rng.random_range(0..BAG_SLOTS), item)
-                        .unwrap();
+                    e.heap.set_bag(hero, rng.random_range(0..BAG_SLOTS), item).unwrap();
                 }
                 _ => {
                     let op = match rng.random_range(0..6) {
@@ -366,10 +309,7 @@ mod tests {
                     apply(&mut e, op, hero, someone, &mut rng).unwrap();
                 }
             }
-            let fallen: Vec<Addr> = e
-                .living()
-                .filter(|&a| e.heap.stat(a, Slot::Hp).unwrap() < 1)
-                .collect();
+            let fallen: Vec<Addr> = e.living().filter(|&a| e.heap.stat(a, Slot::Hp).unwrap() < 1).collect();
             for actor in fallen {
                 if actor != hero {
                     e.bury(actor).unwrap();
@@ -395,10 +335,7 @@ mod tests {
     fn check(e: &Estate, hero: Addr, seed: u64, step: u32) {
         assert!(e.is_living(hero), "seed {seed} step {step}: hero lost");
         for actor in e.living() {
-            assert!(
-                e.heap.stat(actor, Slot::Hp).is_ok(),
-                "seed {seed} step {step}: HP faulted"
-            );
+            assert!(e.heap.stat(actor, Slot::Hp).is_ok(), "seed {seed} step {step}: HP faulted");
         }
         for n in 0..BLOCKS.count {
             let canary = e.heap.read(Addr(BLOCKS.addr(n).0 + CANARY_OFFSET));
