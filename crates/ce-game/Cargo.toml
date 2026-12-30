@@ -13,10 +13,9 @@ ce-synth.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 directories.workspace = true
-ratatui.workspace = true
+font8x8.workspace = true
+minifb.workspace = true
+png.workspace = true
 rodio.workspace = true
 ron.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
-insta.workspace = true

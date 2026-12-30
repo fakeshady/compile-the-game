@@ -6,9 +6,23 @@ use ce_core::content::Content;
 use ce_core::heap::{Addr, Slot};
 use ce_core::leak::Pos;
 use ce_core::world::{Dir, GameEvent, Intent, Mode, World, slot_name};
-use ratatui::crossterm::event::KeyCode;
 
 use crate::save::Slot as SaveSlot;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    Esc,
+    Enter,
+    PageUp,
+    PageDown,
+    Help,
+    Char(char),
+}
 
 pub enum Screen {
     Title,
@@ -50,6 +64,9 @@ pub struct App {
     save: Option<SaveSlot>,
     pub can_continue: bool,
     pub notice: String,
+    pub spoke_at: u32,
+    volume: u8,
+    muted: bool,
 }
 
 const FLASH_FRAMES: u8 = 24; // about 800 ms at 33 ms a frame
@@ -77,6 +94,9 @@ impl App {
             save: None,
             can_continue: false,
             notice: String::new(),
+            spoke_at: 0,
+            volume: 7,
+            muted: false,
         }
     }
 
@@ -133,6 +153,7 @@ impl App {
                 GameEvent::Speak(who, words) => {
                     self.log.push(format!(" > {}: {words}", self.world.content.actors[who].name));
                     self.speech = Some((who, words));
+                    self.spoke_at = self.frame;
                 }
                 GameEvent::Hit { hero, damage } => {
                     *(if hero { &mut self.hero_hurt } else { &mut self.foe_hurt }) = Some(damage);
@@ -150,17 +171,55 @@ impl App {
         }
     }
 
-    pub fn key(&mut self, key: KeyCode) {
+    pub fn volume(&self) -> u8 {
+        if self.muted { 0 } else { self.volume }
+    }
+
+    /// Which song suits what is going on. Indexes `assets::songs`.
+    pub fn track(&self) -> usize {
+        if matches!(self.screen, Screen::Title) {
+            return 0;
+        }
+        match &self.world.mode {
+            Mode::Combat(f) if self.world.def(f.foes[0]).is_some_and(|d| d.boss) => 5,
+            Mode::Combat(_) => 4,
+            Mode::Escheat => 0,
+            _ => 1 + self.world.zone,
+        }
+    }
+
+    /// Closing the window: save, unless there is no game in progress.
+    pub fn leave(&mut self) {
+        if !matches!(self.screen, Screen::Title) {
+            self.autosave();
+        }
+    }
+
+    pub fn key(&mut self, key: Key) {
+        match key {
+            Key::Char('m') => self.muted = !self.muted,
+            Key::Char('-') => self.volume = self.volume.saturating_sub(1),
+            Key::Char('+') => (self.volume, self.muted) = ((self.volume + 1).min(10), false),
+            _ => return self.game_key(key),
+        }
+        let level = if self.muted { "muted".into() } else { format!("{}/10", self.volume) };
+        self.notice = format!("Music: {level}");
+        if !matches!(self.screen, Screen::Title) {
+            self.log.push(format!(" - Music: {level}"));
+        }
+    }
+
+    fn game_key(&mut self, key: Key) {
         match self.screen {
             Screen::Title => match key {
-                KeyCode::Char('q') | KeyCode::Esc => self.done = true,
-                KeyCode::Char('c') | KeyCode::Enter if self.can_continue => self.resume(),
-                KeyCode::Char('n') => self.screen = Screen::Play,
+                Key::Char('q') | Key::Esc => self.done = true,
+                Key::Char('c') | Key::Enter if self.can_continue => self.resume(),
+                Key::Char('n') => self.screen = Screen::Play,
                 _ if self.can_continue => {}
                 _ => self.screen = Screen::Play,
             },
             Screen::Quit => match key {
-                KeyCode::Char('y') => {
+                Key::Char('y') => {
                     self.autosave();
                     self.done = true;
                 }
@@ -173,16 +232,16 @@ impl App {
         }
     }
 
-    fn memory_key(&mut self, key: KeyCode, cursor: u16) {
+    fn memory_key(&mut self, key: Key, cursor: u16) {
         let next = match key {
-            KeyCode::Tab | KeyCode::Esc => return self.screen = Screen::Play,
-            KeyCode::Up | KeyCode::Char('k') => cursor.wrapping_sub(0x10),
-            KeyCode::Down | KeyCode::Char('j') => cursor.wrapping_add(0x10),
-            KeyCode::Left | KeyCode::Char('h') => cursor.wrapping_sub(2),
-            KeyCode::Right | KeyCode::Char('l') => cursor.wrapping_add(2),
-            KeyCode::PageUp => cursor.wrapping_sub(0x100),
-            KeyCode::PageDown => cursor.wrapping_add(0x100),
-            KeyCode::Enter => match self.world.estate.heap.read(Addr(cursor)) {
+            Key::Tab | Key::Esc => return self.screen = Screen::Play,
+            Key::Up | Key::Char('k') => cursor.wrapping_sub(0x10),
+            Key::Down | Key::Char('j') => cursor.wrapping_add(0x10),
+            Key::Left | Key::Char('h') => cursor.wrapping_sub(2),
+            Key::Right | Key::Char('l') => cursor.wrapping_add(2),
+            Key::PageUp => cursor.wrapping_sub(0x100),
+            Key::PageDown => cursor.wrapping_add(0x100),
+            Key::Enter => match self.world.estate.heap.read(Addr(cursor)) {
                 Ok(to) if (2..0x1000).contains(&to) => to & !1,
                 _ => cursor,
             },
@@ -191,10 +250,10 @@ impl App {
         self.screen = Screen::Memory { cursor: next & 0x0FFE };
     }
 
-    fn bag_key(&mut self, key: KeyCode, dropping: bool) {
+    fn bag_key(&mut self, key: Key, dropping: bool) {
         match key {
-            KeyCode::Char('x') => self.screen = Screen::Bag { dropping: !dropping },
-            KeyCode::Char(c @ '1'..='8') => {
+            Key::Char('x') => self.screen = Screen::Bag { dropping: !dropping },
+            Key::Char(c @ '1'..='8') => {
                 let pocket = c as u16 - '1' as u16;
                 self.screen = Screen::Play;
                 self.act(if dropping { Intent::DropItem(pocket) } else { Intent::UseItem(pocket) });
@@ -203,9 +262,9 @@ impl App {
         }
     }
 
-    fn play_key(&mut self, key: KeyCode) {
+    fn play_key(&mut self, key: Key) {
         if let Some(verb) = self.choosing.take() {
-            if let KeyCode::Char(c @ '1'..='6') = key {
+            if let Key::Char(c @ '1'..='6') = key {
                 let slot = Slot::ALL[c as usize - '1' as usize];
                 self.act(match verb {
                     Verb::Pin => Intent::Pin(slot),
@@ -215,46 +274,46 @@ impl App {
             return;
         }
         match key {
-            KeyCode::Tab => {
+            Key::Tab => {
                 let cell = self.world.estate.heap.ptr(self.world.hero, Slot::Atk).map_or(0x0700, |a| a.0);
                 self.screen = Screen::Memory { cursor: cell };
                 return;
             }
-            KeyCode::F(1) | KeyCode::Char('?') => return self.screen = Screen::Help,
+            Key::Help | Key::Char('?') => return self.screen = Screen::Help,
             _ => {}
         }
         let intent = match self.world.mode {
             Mode::Explore => match key {
-                KeyCode::Up | KeyCode::Char('k') => Intent::Move(Dir::Up),
-                KeyCode::Down | KeyCode::Char('j') => Intent::Move(Dir::Down),
-                KeyCode::Left | KeyCode::Char('h') => Intent::Move(Dir::Left),
-                KeyCode::Right | KeyCode::Char('l') => Intent::Move(Dir::Right),
-                KeyCode::Char('e') | KeyCode::Enter => Intent::Interact,
-                KeyCode::Char('.') | KeyCode::Char(' ') => Intent::Wait,
-                KeyCode::Char('i') => {
+                Key::Up | Key::Char('k') => Intent::Move(Dir::Up),
+                Key::Down | Key::Char('j') => Intent::Move(Dir::Down),
+                Key::Left | Key::Char('h') => Intent::Move(Dir::Left),
+                Key::Right | Key::Char('l') => Intent::Move(Dir::Right),
+                Key::Char('e') | Key::Enter => Intent::Interact,
+                Key::Char('.') | Key::Char(' ') => Intent::Wait,
+                Key::Char('i') => {
                     self.act(Intent::OpenBag);
                     return self.screen = Screen::Bag { dropping: false };
                 }
-                KeyCode::Esc => return self.screen = Screen::Quit,
+                Key::Esc => return self.screen = Screen::Quit,
                 _ => return,
             },
             Mode::Combat(_) => match key {
-                KeyCode::Char('a') => Intent::Attack,
-                KeyCode::Char('d') => Intent::Defend,
-                KeyCode::Char('f') => Intent::Flee,
-                KeyCode::Char('1') => Intent::Peek,
-                KeyCode::Char('2') => return self.choosing = Some(Verb::Pin),
-                KeyCode::Char('3') => return self.choosing = Some(Verb::Swap),
-                KeyCode::Char('i') => return self.screen = Screen::Bag { dropping: false },
-                KeyCode::Esc => return self.screen = Screen::Quit,
+                Key::Char('a') => Intent::Attack,
+                Key::Char('d') => Intent::Defend,
+                Key::Char('f') => Intent::Flee,
+                Key::Char('1') => Intent::Peek,
+                Key::Char('2') => return self.choosing = Some(Verb::Pin),
+                Key::Char('3') => return self.choosing = Some(Verb::Swap),
+                Key::Char('i') => return self.screen = Screen::Bag { dropping: false },
+                Key::Esc => return self.screen = Screen::Quit,
                 _ => return,
             },
             Mode::Menu(_) => match key {
-                KeyCode::Char(c @ '1'..='9') => Intent::Choose(c as usize - '1' as usize),
-                KeyCode::Esc => Intent::Cancel,
+                Key::Char(c @ '1'..='9') => Intent::Choose(c as usize - '1' as usize),
+                Key::Esc => Intent::Cancel,
                 _ => return,
             },
-            Mode::Escheat => return self.done = matches!(key, KeyCode::Char('q') | KeyCode::Esc),
+            Mode::Escheat => return self.done = matches!(key, Key::Char('q') | Key::Esc),
         };
         self.act(intent);
     }
@@ -273,7 +332,7 @@ impl App {
             }
             None => match self.world.mode {
                 Mode::Explore => {
-                    " arrows/hjkl move  e interact  . wait  i bag  Tab memory  F1 help  Esc quit".into()
+                    " arrows move  e talk  . wait  i bag  Tab memory  F1 help  -+ volume  Esc quit".into()
                 }
                 Mode::Combat(_) => " choose an action   Tab memory  F1 help".into(),
                 Mode::Menu(_) => " press a number   Esc leave (where leaving is permitted)".into(),

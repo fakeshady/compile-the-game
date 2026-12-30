@@ -1,18 +1,12 @@
-//! Plays the game without a terminal, so agents and tests can see what it looks like.
-
-use std::fmt::Write;
+//! Plays the game without a window, so agents and tests can see what it looks like.
 
 use anyhow::{Context, bail};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::KeyCode;
-use ratatui::style::Color;
 
-use crate::app::{App, Screen};
-use crate::ui;
+use crate::app::{App, Key, Screen};
+use crate::scene::View;
 
 /// "right*12 e tab" -> keys. Single characters stand for themselves.
-pub fn parse_keys(text: &str) -> anyhow::Result<Vec<KeyCode>> {
+pub fn parse_keys(text: &str) -> anyhow::Result<Vec<Key>> {
     let mut keys = Vec::new();
     for token in text.split_whitespace() {
         let (name, count) = match token.split_once('*') {
@@ -20,18 +14,18 @@ pub fn parse_keys(text: &str) -> anyhow::Result<Vec<KeyCode>> {
             None => (token, 1),
         };
         let key = match name {
-            "up" => KeyCode::Up,
-            "down" => KeyCode::Down,
-            "left" => KeyCode::Left,
-            "right" => KeyCode::Right,
-            "tab" => KeyCode::Tab,
-            "esc" => KeyCode::Esc,
-            "enter" => KeyCode::Enter,
-            "space" => KeyCode::Char(' '),
-            "pgup" => KeyCode::PageUp,
-            "pgdn" => KeyCode::PageDown,
-            "f1" => KeyCode::F(1),
-            _ if name.chars().count() == 1 => KeyCode::Char(name.chars().next().expect("one char")),
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "tab" => Key::Tab,
+            "esc" => Key::Esc,
+            "enter" => Key::Enter,
+            "space" => Key::Char(' '),
+            "pgup" => Key::PageUp,
+            "pgdn" => Key::PageDown,
+            "f1" => Key::Help,
+            _ if name.chars().count() == 1 => Key::Char(name.chars().next().expect("one char")),
             _ => bail!("unknown key {name}"),
         };
         keys.extend(std::iter::repeat_n(key, count));
@@ -51,32 +45,15 @@ pub fn jump(app: &mut App, zone: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn frame(app: &App) -> anyhow::Result<String> {
-    let mut terminal = Terminal::new(TestBackend::new(ui::W, ui::H))?;
-    terminal.draw(|f| ui::draw(f, app))?;
-    let buf = terminal.backend().buffer();
-    Ok(ui::to_text(buf, buf.area))
-}
-
-/// The same frame with 24-bit colour escapes.
-pub fn ansi(app: &App) -> anyhow::Result<String> {
-    let mut terminal = Terminal::new(TestBackend::new(ui::W, ui::H))?;
-    terminal.draw(|f| ui::draw(f, app))?;
-    let buf = terminal.backend().buffer();
-    let mut out = String::new();
-    for y in 0..ui::H {
-        for x in 0..ui::W {
-            let cell = &buf[(x, y)];
-            for (layer, color) in [(38, cell.fg), (48, cell.bg)] {
-                if let Color::Rgb(r, g, b) = color {
-                    write!(out, "\x1b[{layer};2;{r};{g};{b}m")?;
-                }
-            }
-            out.push_str(cell.symbol());
-        }
-        out.push_str("\x1b[0m\n");
+/// The current screen after `ticks` animation frames.
+pub fn picture(app: &mut App, ticks: u32) -> anyhow::Result<View> {
+    let mut view = View::new(app)?;
+    for _ in 0..ticks {
+        app.tick();
+        view.tick(app);
     }
-    Ok(out)
+    view.draw(app);
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -84,55 +61,53 @@ mod tests {
     use super::*;
     use crate::assets;
 
-    fn play(keys: &str) -> String {
+    fn play(keys: &str) -> App {
         let mut app = App::new(assets::content().unwrap(), 1);
-        let mut last = frame(&app).unwrap();
         for key in parse_keys(keys).unwrap() {
             app.key(key);
-            last = frame(&app).unwrap();
-            assert!(last.bytes().all(|b| b == b'\n' || (0x20..0x7f).contains(&b)), "non-ASCII:\n{last}");
-            assert!(last.lines().all(|l| l.len() <= 80) && last.lines().count() == 24, "bad size:\n{last}");
         }
-        last
+        app
     }
 
     const TO_GOOSE: &str = "space down*2 right*12 down*3 right*9 down*2 e";
     const GOOSE_TO_RING: &str = "up*2 left*9 up*3 right*18 up*4 right*3";
 
     #[test]
-    fn title() {
-        insta::assert_snapshot!(play(""));
+    fn the_goose_route_by_keyboard() {
+        let app = play(&format!("{TO_GOOSE} {GOOSE_TO_RING}"));
+        let log = app.log.join("\n");
+        assert!(log.contains("your ATK was exchanged with GOOSE's. 6 -> 18"), "{log}");
+        assert!(app.beam.is_some() && app.flash > 0 && app.leaks() == 1);
     }
 
+    /// Every screen draws, is not blank, and is the same picture twice.
     #[test]
-    fn first_steps() {
-        insta::assert_snapshot!(play("space down*2 right*4"));
-    }
-
-    #[test]
-    fn talking_to_the_goose() {
-        insta::assert_snapshot!(play(TO_GOOSE));
-    }
-
-    #[test]
-    fn the_goose_leak() {
-        insta::assert_snapshot!(play(&format!("{TO_GOOSE} {GOOSE_TO_RING}")));
-    }
-
-    #[test]
-    fn memory_after_the_goose_leak() {
-        insta::assert_snapshot!(play(&format!("{TO_GOOSE} {GOOSE_TO_RING} tab")));
-    }
-
-    #[test]
-    fn combat_after_peeking() {
-        insta::assert_snapshot!(play(&format!("{TO_GOOSE} {GOOSE_TO_RING} .*70 1")));
-    }
-
-    #[test]
-    fn overlays_render() {
-        for keys in ["space f1", "space i", "space esc", "space tab pgdn*8", "space tab pgup*7"] {
-            play(keys);
+    fn every_screen_draws() {
+        let ring = format!("{TO_GOOSE} {GOOSE_TO_RING}");
+        let screens = [
+            String::new(),
+            "space".into(),
+            "space f1".into(),
+            "space i".into(),
+            "space esc".into(),
+            "space tab".into(),
+            "space tab pgdn*8".into(),
+            "space tab pgup*7".into(),
+            TO_GOOSE.into(),
+            ring.clone(),
+            format!("{ring} .*70 1"),
+            format!("{ring} .*70 a"),
+            "space down*2 right*30 up*4 right*3 .*70 d*60".into(),
+        ];
+        let mut pictures = Vec::new();
+        for keys in &screens {
+            let draw = || picture(&mut play(keys), 3).unwrap().canvas.px;
+            let px = draw();
+            assert_eq!(px, draw(), "{keys}: not repeatable");
+            let colours: std::collections::BTreeSet<_> = px.iter().collect();
+            assert!(colours.len() > 5, "{keys}: nearly blank");
+            assert!(!pictures.contains(&px), "{keys}: same as an earlier screen");
+            pictures.push(px);
         }
     }
 }

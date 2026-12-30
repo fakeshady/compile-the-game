@@ -257,6 +257,12 @@ impl World {
         self.entities.iter().position(|e| e.zone == zone && e.pos == pos)
     }
 
+    /// Who a leak would hit right now, outside combat.
+    pub fn nearest_target(&self) -> Option<Addr> {
+        let here = self.entities.iter().filter(|e| e.zone == self.zone && e.kind != Kind::Corpse);
+        leak::nearest(self.pos, here.map(|e| (e.addr, e.pos)))
+    }
+
     /// Bag contents: pocket number, item address, index into `content.items`.
     pub fn bag(&self) -> Vec<(u16, Addr, usize)> {
         let heap = &self.estate.heap;
@@ -750,12 +756,7 @@ impl World {
             return self.say(format!("The {name} looks for something of yours to lose. Not yet."));
         }
         let zone = self.zone;
-        let nearby = self
-            .entities
-            .iter()
-            .filter(|e| e.zone == zone && e.kind != Kind::Corpse)
-            .map(|e| (e.addr, e.pos));
-        let target = foe.or_else(|| leak::nearest(self.pos, nearby));
+        let target = foe.or_else(|| self.nearest_target());
         let slot = match op {
             LeakOp::Swap(s) | LeakOp::Alias(s) | LeakOp::Dangle(s) | LeakOp::Drift(s) | LeakOp::Null(s) => {
                 Some(s)

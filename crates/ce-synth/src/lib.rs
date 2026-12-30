@@ -105,26 +105,43 @@ enum Cell {
 }
 
 impl Song {
-    /// `bpm` counts quarter notes; one row is a sixteenth.
-    pub fn parse(bpm: u32, text: &str) -> Result<Self, String> {
-        let mut rows = Vec::new();
+    /// Rows, plus three header lines: `bpm 112`, `pattern A` and `order A A B`.
+    /// `bpm` counts quarter notes; one row is a sixteenth. Without `order`, patterns play as written.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut bpm = 0;
+        let mut order: Vec<String> = Vec::new();
+        let mut patterns: Vec<(String, Vec<[Cell; 4]>)> = vec![(String::new(), Vec::new())];
         for (n, line) in text.lines().enumerate() {
-            let line = line.split(';').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
+            let words: Vec<&str> = line.split(';').next().unwrap_or("").split_whitespace().collect();
+            let at = |what: String| format!("line {}: {what}", n + 1);
+            match words[..] {
+                [] => {}
+                ["bpm", v] => bpm = v.parse().map_err(|_| at(format!("bad bpm `{v}`")))?,
+                ["pattern", name] => patterns.push((name.into(), Vec::new())),
+                ["order", ref names @ ..] => order = names.iter().map(|s| (*s).to_owned()).collect(),
+                _ => {
+                    let cells = words.iter().map(|&c| match c {
+                        "---" => Ok(Cell::Rest),
+                        "..." => Ok(Cell::Hold),
+                        _ => note_hz(c).map(Cell::Note).ok_or_else(|| at(format!("bad note `{c}`"))),
+                    });
+                    let cells = cells.collect::<Result<Vec<_>, _>>()?;
+                    let row = cells.try_into().map_err(|_| at("need 4 columns".into()))?;
+                    patterns.last_mut().expect("starts with one").1.push(row);
+                }
             }
-            let cells = line
-                .split_whitespace()
-                .map(|c| match c {
-                    "---" => Ok(Cell::Rest),
-                    "..." => Ok(Cell::Hold),
-                    _ => note_hz(c).map(Cell::Note).ok_or(format!("line {}: bad note `{c}`", n + 1)),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.push(cells.try_into().map_err(|_| format!("line {}: need 4 columns", n + 1))?);
+        }
+        let mut rows = Vec::new();
+        if order.is_empty() {
+            rows = patterns.into_iter().flat_map(|p| p.1).collect();
+        } else {
+            for name in &order {
+                let found = patterns.iter().find(|p| p.0 == *name);
+                rows.extend(&found.ok_or(format!("order names a missing pattern `{name}`"))?.1);
+            }
         }
         if rows.is_empty() || bpm == 0 {
-            return Err("empty song or zero bpm".into());
+            return Err("empty song or no bpm".into());
         }
         Ok(Self { rows, samples_per_row: SAMPLE_RATE * 60 / bpm / 4 })
     }
@@ -151,6 +168,14 @@ impl Player {
             Voice::new(Wave::Noise, 0.10, 14.0),
         ];
         Self { song, voices, row: 0, tick: 0, corruption: 0 }
+    }
+
+    /// Back to the first note, with the voices silent.
+    pub fn rewind(&mut self) {
+        (self.row, self.tick) = (0, 0);
+        for v in &mut self.voices {
+            (v.hz, v.phase, v.env, v.lfsr) = (0.0, 0.0, 0.0, 1);
+        }
     }
 
     /// 0..=6: how many of the hero's six stat pointers are not their own.
@@ -204,7 +229,7 @@ mod tests {
     #[test]
     fn title_is_audible_deterministic_and_never_clips() {
         let render = |leaks| {
-            let song = Song::parse(112, TITLE).unwrap();
+            let song = Song::parse(TITLE).unwrap();
             let len = song.loop_samples();
             let mut p = Player::new(song);
             p.set_corruption(leaks);
@@ -226,6 +251,6 @@ mod tests {
 
     #[test]
     fn errors_name_the_line() {
-        assert!(Song::parse(120, "C-4 --- ---").err().unwrap().contains("line 1"));
+        assert!(Song::parse("bpm 120\nC-4 --- ---").err().unwrap().contains("line 2"));
     }
 }

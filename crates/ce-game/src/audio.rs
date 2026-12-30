@@ -1,26 +1,50 @@
 use std::num::NonZero;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ce_synth::{Player, SAMPLE_RATE, Song};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Source};
 
+/// Shared with the audio thread. Atomics only: the callback must never wait.
+struct Controls {
+    corruption: AtomicU8,
+    track: AtomicUsize,
+    volume: AtomicU8,
+}
+
 struct ChipSource {
-    player: Player,
-    corruption: Arc<AtomicU8>,
+    players: Vec<Player>,
+    controls: Arc<Controls>,
+    playing: usize,
+    fade: f32,
+    volume: f32,
     n: u32,
 }
+
+const FADE_STEP: f32 = 1.0 / (SAMPLE_RATE as f32 * 0.15);
 
 impl Iterator for ChipSource {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        // Audio callback: no locks, no allocation, no I/O. Poll control state every 256 samples.
         if self.n.is_multiple_of(256) {
-            self.player.set_corruption(self.corruption.load(Ordering::Relaxed));
+            self.volume = f32::from(self.controls.volume.load(Ordering::Relaxed)) / 10.0;
+            let leaks = self.controls.corruption.load(Ordering::Relaxed);
+            self.players[self.playing].set_corruption(leaks);
         }
         self.n = self.n.wrapping_add(1);
-        self.player.next()
+        let wanted = self.controls.track.load(Ordering::Relaxed);
+        if wanted == self.playing {
+            self.fade = (self.fade + FADE_STEP).min(1.0);
+        } else {
+            self.fade -= FADE_STEP;
+            if self.fade <= 0.0 {
+                self.fade = 0.0;
+                self.playing = wanted;
+                self.players[wanted].rewind();
+            }
+        }
+        Some(self.players[self.playing].next()? * self.fade * self.volume)
     }
 }
 
@@ -40,23 +64,37 @@ impl Source for ChipSource {
 }
 
 pub struct Audio {
-    corruption: Arc<AtomicU8>,
+    controls: Arc<Controls>,
+    tracks: usize,
     _sink: Option<MixerDeviceSink>,
+    /// Why there is no sound, if there is none.
+    pub problem: Option<String>,
 }
 
 impl Audio {
-    /// No sound card is not an error. The game must run silently on CI and over SSH.
-    pub fn open(song: Song) -> Self {
-        let corruption = Arc::new(AtomicU8::new(0));
-        let sink = DeviceSinkBuilder::open_default_sink().ok().map(|mut sink| {
-            sink.log_on_drop(false); // otherwise rodio prints over the TUI on exit
-            sink.mixer().add(ChipSource { player: Player::new(song), corruption: corruption.clone(), n: 0 });
+    /// No sound card is not fatal, but the player is told.
+    pub fn open(songs: Vec<Song>) -> Self {
+        let controls = Arc::new(Controls {
+            corruption: AtomicU8::new(0),
+            track: AtomicUsize::new(0),
+            volume: AtomicU8::new(7),
+        });
+        let tracks = songs.len();
+        let opened = DeviceSinkBuilder::open_default_sink();
+        let problem = opened.as_ref().err().map(|e| format!("No sound: {e}"));
+        let sink = opened.ok().map(|mut sink| {
+            sink.log_on_drop(false);
+            let players = songs.into_iter().map(Player::new).collect();
+            let controls = controls.clone();
+            sink.mixer().add(ChipSource { players, controls, playing: 0, fade: 0.0, volume: 0.0, n: 0 });
             sink
         });
-        Self { corruption, _sink: sink }
+        Self { controls, tracks, _sink: sink, problem }
     }
 
-    pub fn set_corruption(&self, leaked: u8) {
-        self.corruption.store(leaked, Ordering::Relaxed);
+    pub fn update(&self, track: usize, leaks: u8, volume: u8) {
+        self.controls.track.store(track.min(self.tracks - 1), Ordering::Relaxed);
+        self.controls.corruption.store(leaks, Ordering::Relaxed);
+        self.controls.volume.store(volume.min(10), Ordering::Relaxed);
     }
 }

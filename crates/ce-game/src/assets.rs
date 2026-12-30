@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
 use ce_core::content::Content;
+use ce_synth::Song;
 
 const MAPS: &[(&str, &str)] = &[
     ("reading_room", include_str!("../assets/maps/reading_room.map")),
     ("the_stack", include_str!("../assets/maps/the_stack.map")),
     ("heapsborough", include_str!("../assets/maps/heapsborough.map")),
 ];
-
-pub const TITLE_SONG: &str = include_str!("../assets/music/title.trk");
 
 pub fn content() -> anyhow::Result<Arc<Content>> {
     let loaded = Content::load(
@@ -20,24 +19,43 @@ pub fn content() -> anyhow::Result<Arc<Content>> {
     loaded.map(Arc::new).map_err(|bad| anyhow::anyhow!("broken content:\n{}", bad.join("\n")))
 }
 
-pub fn portrait(actor: &str) -> &'static str {
-    match actor {
-        "process_server" => include_str!("../assets/art/process_server.txt"),
-        "zombie_process" => include_str!("../assets/art/zombie_process.txt"),
-        "executor" => include_str!("../assets/art/executor.txt"),
-        "mourner" => include_str!("../assets/art/mourner.txt"),
-        "goose" => include_str!("../assets/art/goose.txt"),
-        "baker" => include_str!("../assets/art/baker.txt"),
-        "notary" => include_str!("../assets/art/notary.txt"),
-        "orphan" => include_str!("../assets/art/orphan.txt"),
-        "postmistress" => include_str!("../assets/art/postmistress.txt"),
-        "cousin" => include_str!("../assets/art/cousin.txt"),
-        "reverend" => include_str!("../assets/art/reverend.txt"),
-        "pallbearer" => include_str!("../assets/art/pallbearer.txt"),
-        "stack_frame" => include_str!("../assets/art/stack_frame.txt"),
-        "undertaker" => include_str!("../assets/art/undertaker.txt"),
-        _ => "",
-    }
+/// In the order `App::track` expects.
+pub fn songs() -> anyhow::Result<Vec<Song>> {
+    let files = [
+        ("title", include_str!("../assets/music/title.trk")),
+        ("reading_room", include_str!("../assets/music/reading_room.trk")),
+        ("heapsborough", include_str!("../assets/music/heapsborough.trk")),
+        ("stack", include_str!("../assets/music/stack.trk")),
+        ("combat", include_str!("../assets/music/combat.trk")),
+        ("boss", include_str!("../assets/music/boss.trk")),
+    ];
+    files
+        .iter()
+        .map(|(name, text)| Song::parse(text).map_err(|e| anyhow::anyhow!("{name}.trk: {e}")))
+        .collect()
 }
 
-pub const LOGO: &str = include_str!("../assets/art/logo.txt");
+#[cfg(test)]
+mod tests {
+    use ce_synth::Player;
+
+    /// Every song is audible, never clips however corrupted, and repeats exactly.
+    #[test]
+    fn the_soundtrack_is_healthy() {
+        for (n, song) in super::songs().unwrap().into_iter().enumerate() {
+            let len = song.loop_samples();
+            assert!(len > 44_100 * 4, "song {n} is under four seconds");
+            let mut player = Player::new(song);
+            for leaks in [0, 1, 6] {
+                player.rewind();
+                player.set_corruption(leaks);
+                let audio: Vec<f32> = player.by_ref().take(len).collect();
+                let peak = audio.iter().fold(0f32, |m, s| m.max(s.abs()));
+                let rms = (audio.iter().map(|s| s * s).sum::<f32>() / len as f32).sqrt();
+                assert!(peak < 1.0 && (0.05..0.35).contains(&rms), "song {n} leaks {leaks}: {peak} {rms}");
+                player.rewind();
+                assert!(player.by_ref().take(len).eq(audio), "song {n} does not repeat");
+            }
+        }
+    }
+}
