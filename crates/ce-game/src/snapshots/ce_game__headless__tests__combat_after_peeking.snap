@@ -2,17 +2,17 @@
 source: crates/ce-game/src/headless.rs
 expression: "play(&format!(\"{TO_GOOSE} {GOOSE_TO_RING} .*70 1\"))"
 ---
- COMBAT  round 1                                            Cycles [###---] 3/6
+ COMBAT  round 1                                          Cycles  3/6==------
 +----------------------------------------------+-- PEEK: PROCESS SERVER -------+
 |                                              |                               |
 |      .-----.                                 | slot   theirs      yours      |
-|      | o_o |      HP [##########] 18/18      | HP     07D0=  18   0700=  30  |
-|      '--+--'                                 | MAXHP  07D2=  18   0702=  30  |
-|     /|SERVED|\    intent: SUBPOENA (atk 7)   | ATK    07D4=   7   0724=  18  |
-|      |______|                                | DEF    07D6=   1   0706=   2  |
-|       /    \                                 | WIT    07D8=   4   0708=   5  |
-|                                              | LUCK   07DA=   2   070A=   5  |
-|  you  HP [##########] 30/30                  |                               |
+|      | o_o |      HP  18/18==============    | HP     0830=  18   0700=  30  |
+|      '--+--'                                 | MAXHP  0832=  18   0702=  30  |
+|     /|SERVED|\    intent: SUBPOENA (atk 7)   | ATK    0834=   7   0724=  18  |
+|      |______|                                | DEF    0836=   1   0706=   2  |
+|       /    \                                 | WIT    0838=   4   0708=   5  |
+|    _    _    _    _    _    _    _    _    _ | LUCK   083A=   2   070A=   5  |
+|  you   30/30========================         |                               |
 |                                              |                               |
 |  [a] ATTACK        [d] DEFEND                | SWAP trades one row, for good.|
 |  [1] PEEK   1cyc   [2] PIN    2cyc           | ^ is pinned: cannot be traded.|

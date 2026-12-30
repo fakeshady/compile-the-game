@@ -52,7 +52,15 @@ pub enum GameEvent {
     /// Something happened to memory. Shown with a `!`.
     Alert(String),
     Refused(String),
-    Leaked(Option<Slot>),
+    /// Who is talking (index into `content.actors`) and what they say.
+    Speak(usize, String),
+    /// Which stat moved, and where the other end of the pointer is standing.
+    Leaked(Option<Slot>, Option<Pos>),
+    /// Damage dealt, for the screen to make a fuss about.
+    Hit {
+        hero: bool,
+        damage: i16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +118,9 @@ pub struct World {
     pub content: Arc<Content>,
     #[serde(skip)]
     pub(crate) out: Vec<GameEvent>,
+    /// Scratch for the current round; set before every use.
+    #[serde(skip)]
+    pub(crate) fight_round: u32,
     pub estate: Estate,
     pub(crate) rng: Pcg32,
     pub(crate) combat_rng: Pcg32,
@@ -155,6 +166,7 @@ impl World {
         let zones = content.zones.len();
         let mut world = Self {
             out: Vec::new(),
+            fight_round: 1,
             estate,
             rng: Pcg32::seed_from_u64(seed),
             combat_rng: Pcg32::seed_from_u64(seed ^ 0x5EED_C0DE),
@@ -409,6 +421,8 @@ impl World {
                     self.entities[i].pos = self.pos;
                 }
             }
+        } else if self.content.terrain(self.zone, to) == '~' {
+            return self.drink();
         } else if !self.content.walkable(self.zone, to) {
             return self.refuse("That is a wall. It is load-bearing. So few of us are.");
         }
@@ -433,6 +447,19 @@ impl World {
         }
         let steps = self.steps;
         self.trigger(|r| matches!(r, Refire::EverySteps(n) if steps.is_multiple_of(n)), None);
+        self.end_turn();
+    }
+
+    /// Water is free healing, so a bad fight costs time and not the whole run.
+    fn drink(&mut self) {
+        let hp = self.estate.effective(self.hero, Slot::Hp);
+        let max = self.estate.effective(self.hero, Slot::MaxHp);
+        if hp >= max {
+            return self.refuse("You are not thirsty. The water looks relieved.");
+        }
+        let _ = self.estate.heap.set_stat(self.hero, Slot::Hp, max);
+        self.say(format!("You drink. It tastes of pennies and other people's wishes. +{} HP.", max - hp));
+        self.trigger(|r| r == Refire::OnHeal, None);
         self.end_turn();
     }
 
@@ -497,7 +524,8 @@ impl World {
                 e.stunned -= 1;
                 continue;
             }
-            let hunting = e.kind == Kind::Enemy;
+            // Bosses wait. It is their building.
+            let hunting = e.kind == Kind::Enemy && !self.content.actors[e.def].boss;
             if !hunting && !e.tracking {
                 continue;
             }
@@ -577,11 +605,13 @@ impl World {
         self.entities[i].talks += 1;
         // Alternate, so a permanent condition cannot hide someone's story.
         match self.reaction(addr) {
-            Some(line) if self.entities[i].talks % 2 == 1 => self.say(format!("{}: {line}", def.name)),
-            _ => self.next_story(i, def, &talk.lines),
+            Some(line) if self.entities[i].talks % 2 == 1 => {
+                self.out.push(GameEvent::Speak(self.entities[i].def, line))
+            }
+            _ => self.next_story(i, &talk.lines),
         }
         if self.bonuses().any(|b| b == Bonus::ExtraLine) {
-            self.next_story(i, def, &talk.lines);
+            self.next_story(i, &talk.lines);
         }
         if def.follows {
             self.entities[i].tracking = true;
@@ -598,10 +628,10 @@ impl World {
         }
     }
 
-    fn next_story(&mut self, i: usize, def: &ActorDef, lines: &[String]) {
+    fn next_story(&mut self, i: usize, lines: &[String]) {
         let n = self.entities[i].stories;
         self.entities[i].stories += 1;
-        self.say(format!("{}: {}", def.name, lines[n % lines.len()]));
+        self.out.push(GameEvent::Speak(self.entities[i].def, lines[n % lines.len()].clone()));
     }
 
     fn talk_to_corpse(&mut self) {
@@ -729,6 +759,7 @@ impl World {
         };
         let read = |w: &Self| slot.and_then(|s| w.estate.heap.stat(w.hero, s).ok());
         let before = read(self);
+        let whereabouts = target.and_then(|t| self.entity(t)).map(|e| e.pos);
         let outcome = leak::apply(&mut self.estate, op, self.hero, target, &mut self.rng)
             .expect("hero and target records are mapped");
         let after = read(self);
@@ -741,7 +772,7 @@ impl World {
                 let stat = slot.map_or("bag", slot_name);
                 return self.alert(format!("The {name} pulls at your {stat}. A pin holds it."));
             }
-            Outcome::Leaked(s) => self.out.push(GameEvent::Leaked(s)),
+            Outcome::Leaked(s) => self.out.push(GameEvent::Leaked(s, whereabouts)),
         }
         let stat = slot.map_or("bag", slot_name);
         let show = |v: Option<i16>| v.map_or("SEGV".into(), |v| v.to_string());

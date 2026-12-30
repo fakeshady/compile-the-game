@@ -2,23 +2,27 @@
 source: crates/ce-game/src/headless.rs
 expression: "play(\"\")"
 ---
-
-
-
-
-             ___ ___  __  __ ___ ___ _    ___   ___ ___ ___  ___  ___
-            / __/ _ \|  \/  | _ \_ _| |  | __| | __| _ \ _ \/ _ \| _ \
-           | (_| (_) | |\/| |  _/| || |__| _|  | _||   /   / (_) |   /
-            \___\___/|_|  |_|_| |___|____|___| |___|_|_\_|_\\___/|_|_\
-                        I  N  H  E  R  I  T  A  N  C  E
-
-
-
-
-                    error[E0106]: missing lifetime specifier
-
-               Your great-aunt has died. You are next in the list.
-
-
-               any key  accept the inheritance
-               q        decline it
+0    1   7     4   F      4  2    9       B      D        5          8  D   9
+4    9   E     3   1      2  B    F       F      A        1          7  3   B
+9 D  5   A   B     3      6  4    5              6        F  4      04  7   5
+  8          8     B      F  0    1              A           D      CF  8   A
+  C          ___ ___  __  __ ___ ___ _    ___   ___ ___ ___  ___  ___2      1
+  9         / __/ _ \|  \/  | _ \_ _| |  | __| | __| _ \ _ \/ _ \| _ \      2
+  E        | (_| (_) | |\/| |  _/| || |__| _|  | _||   /   / (_) |   /     63
+  8         \___\___/|_|  |_|_| |___|____|___| |___|_|_\_|_\\___/|_|_\     43F
+  E                     I  N  H  E  R  I  T  A  N  C  E      1      5 2    8 1
+  C     8    3     2      6 7              8    2B           F     A2 D    3 F
+  1     2    2     4        B              E   BA       8    F     4D 1    B 0
+  6     6    B     6        9  8           F   6C       A    6   1 5B 0    C 0
+  3     3    9              5  0           8   82       9    0   4 78 7    9 D
+  E     1    8      error[E0106]: missing lifetime specifier 7   D 4B F    3 0
+        7 1           6     E  7           D   BC     D F        E 0  9    2 E
+        3 F    Your great-aunt has died. You are next in the list. 8  4    2 9
+ 6      D 8   5       B     B  8       4   D   A      E09        F A  F    9 4
+ 2      7 D   0       0     7  9       0   7   A      8DE        C 2  4    C D
+ 4      7 5    any key  accept the inheritance 6    E F29     6  0 6  7      B
+ 3      D 5 C  q        decline it     5       1    8 6C5     2  6 3  D
+ 5      D 0 C 5       5 0   E  6       0       E    4 7AF     6  8 5
+ C        9 4 9       F 8      2       2       5    10080     0  9
+ 6        3 5 6     3 2 D      F       0            1B76      9  A
+ E 7      3 7 8     0 D 0              7            75FC      A

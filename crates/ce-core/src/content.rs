@@ -64,6 +64,10 @@ pub enum Trick {
     ReviveOnce,
     /// Adds a copy sharing the same HP cell at rounds 2, 4 and 6.
     Recurse,
+    /// Braces instead of attacking on even rounds.
+    DefendAlternate,
+    /// +1 damage for every round the fight has lasted.
+    Escalate,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -146,6 +150,9 @@ pub struct ZoneDef {
     pub map: String,
     pub things: BTreeMap<char, Thing>,
     pub arrival: String,
+    /// Lamps. Purely decorative.
+    #[serde(default)]
+    pub lights: Vec<(i16, i16)>,
     /// Enemy id, glyph to enter by, message. Fires after the first leak in this zone.
     #[serde(default)]
     pub after_leak: Option<(String, char, String)>,

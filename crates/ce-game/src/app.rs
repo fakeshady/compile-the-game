@@ -4,8 +4,11 @@ use std::sync::Arc;
 
 use ce_core::content::Content;
 use ce_core::heap::{Addr, Slot};
+use ce_core::leak::Pos;
 use ce_core::world::{Dir, GameEvent, Intent, Mode, World, slot_name};
 use ratatui::crossterm::event::KeyCode;
+
+use crate::save::Slot as SaveSlot;
 
 pub enum Screen {
     Title,
@@ -34,9 +37,23 @@ pub struct App {
     pub changed: Option<Slot>,
     pub flash: u8,
     pub done: bool,
+    /// Animation clock. Only `tick` moves it, so headless frames are repeatable.
+    pub frame: u32,
+    /// Where the last leak went.
+    pub beam: Option<Pos>,
+    /// Index into `content.actors`, and the words.
+    pub speech: Option<(usize, String)>,
+    /// Damage numbers from the last round, and frames left to show them.
+    pub foe_hurt: Option<i16>,
+    pub hero_hurt: Option<i16>,
+    pub impact: u8,
+    save: Option<SaveSlot>,
+    pub can_continue: bool,
+    pub notice: String,
 }
 
-const FLASH_FRAMES: u8 = 12; // about 400 ms at 33 ms a frame
+const FLASH_FRAMES: u8 = 24; // about 800 ms at 33 ms a frame
+pub const IMPACT_FRAMES: u8 = 14;
 
 impl App {
     pub fn new(content: Arc<Content>, seed: u64) -> Self {
@@ -51,29 +68,85 @@ impl App {
             changed: None,
             flash: 0,
             done: false,
+            frame: 0,
+            beam: None,
+            speech: None,
+            foe_hurt: None,
+            hero_hurt: None,
+            impact: 0,
+            save: None,
+            can_continue: false,
+            notice: String::new(),
         }
     }
 
-    /// Returns true if something on screen changed.
-    pub fn tick(&mut self) -> bool {
-        let was = self.flash;
-        self.flash = was.saturating_sub(1);
-        was > 0
+    pub fn with_save(mut self, save: Option<SaveSlot>) -> Self {
+        self.can_continue = save.as_ref().is_some_and(SaveSlot::exists);
+        self.save = save;
+        self
+    }
+
+    /// One 33 ms animation frame. Never touches the world.
+    pub fn tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.flash = self.flash.saturating_sub(1);
+        self.impact = self.impact.saturating_sub(1);
+    }
+
+    fn autosave(&mut self) {
+        let Some(save) = &self.save else { return };
+        if self.world.mode == Mode::Escheat {
+            save.retire();
+        } else if let Err(e) = save.write(&self.world) {
+            self.log.push(format!(" - Could not save: {e}"));
+        }
+    }
+
+    fn resume(&mut self) {
+        let Some(save) = &self.save else { return };
+        match save.read(self.world.content.clone()) {
+            Ok(world) => {
+                self.world = world;
+                self.log = vec![" > You pick up where you left off. The paperwork has been waiting.".into()];
+                self.screen = Screen::Play;
+            }
+            Err(e) => {
+                self.notice = match save.set_aside() {
+                    Ok(()) => format!("Could not load: {e}. The file was kept."),
+                    Err(_) => format!("Could not load: {e}."),
+                };
+                self.can_continue = save.exists();
+            }
+        }
     }
 
     fn act(&mut self, intent: Intent) {
         self.fresh = self.log.len();
         self.changed = None;
+        (self.beam, self.speech, self.foe_hurt, self.hero_hurt) = (None, None, None, None);
+        let before = (self.world.zone, self.world.heir, self.world.mode == Mode::Escheat);
         for event in self.world.step(intent) {
             match event {
                 GameEvent::Say(s) => self.log.push(format!(" > {s}")),
                 GameEvent::Alert(s) => self.log.push(format!(" ! {s}")),
                 GameEvent::Refused(s) => self.log.push(format!(" - {s}")),
-                GameEvent::Leaked(slot) => {
+                GameEvent::Speak(who, words) => {
+                    self.log.push(format!(" > {}: {words}", self.world.content.actors[who].name));
+                    self.speech = Some((who, words));
+                }
+                GameEvent::Hit { hero, damage } => {
+                    *(if hero { &mut self.hero_hurt } else { &mut self.foe_hurt }) = Some(damage);
+                    self.impact = IMPACT_FRAMES;
+                }
+                GameEvent::Leaked(slot, at) => {
                     self.changed = slot;
+                    self.beam = at;
                     self.flash = FLASH_FRAMES;
                 }
             }
+        }
+        if before != (self.world.zone, self.world.heir, self.world.mode == Mode::Escheat) {
+            self.autosave();
         }
     }
 
@@ -81,10 +154,16 @@ impl App {
         match self.screen {
             Screen::Title => match key {
                 KeyCode::Char('q') | KeyCode::Esc => self.done = true,
+                KeyCode::Char('c') | KeyCode::Enter if self.can_continue => self.resume(),
+                KeyCode::Char('n') => self.screen = Screen::Play,
+                _ if self.can_continue => {}
                 _ => self.screen = Screen::Play,
             },
             Screen::Quit => match key {
-                KeyCode::Char('y') => self.done = true,
+                KeyCode::Char('y') => {
+                    self.autosave();
+                    self.done = true;
+                }
                 _ => self.screen = Screen::Play,
             },
             Screen::Help => self.screen = Screen::Play,

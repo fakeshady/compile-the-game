@@ -9,6 +9,7 @@ use ce_core::world::{Dir, GameEvent, Intent, MenuKind, Mode, World};
 fn content() -> Arc<Content> {
     let maps = [
         ("reading_room", include_str!("../../ce-game/assets/maps/reading_room.map")),
+        ("the_stack", include_str!("../../ce-game/assets/maps/the_stack.map")),
         ("heapsborough", include_str!("../../ce-game/assets/maps/heapsborough.map")),
     ];
     let loaded = Content::load(
@@ -174,12 +175,6 @@ fn sharing_an_hp_cell_kills_both() {
 #[test]
 fn one_hit_hurts_every_undertaker() {
     let mut w = world(5);
-    let def = w.content.actor("undertaker").unwrap();
-    // Recast a townsperson, since the Undertaker's own zone is not built yet.
-    let e = w.entities.iter_mut().find(|e| e.zone == 1).unwrap();
-    (e.def, e.kind) = (def, ce_core::world::Kind::Enemy);
-    let a = e.addr;
-    w.estate.heap.set_stat(a, Slot::Hp, 60).unwrap();
     w.estate.heap.set_stat(w.hero, Slot::Hp, 500).unwrap();
     let foe = duel(&mut w, "undertaker");
     for _ in 0..5 {
@@ -190,7 +185,7 @@ fn one_hit_hurts_every_undertaker() {
     assert_eq!(copies.len(), 4);
     w.step(Intent::Attack);
     let left = stat(&w, foe, Slot::Hp);
-    assert!(left < 60);
+    assert!(left < 48);
     assert!(copies.iter().all(|&c| stat(&w, c, Slot::Hp) == left));
     w.estate.heap.set_stat(foe, Slot::Hp, 1).unwrap();
     w.step(Intent::Attack);
@@ -326,4 +321,39 @@ fn mashing_buttons_is_safe() {
             assert!(w.mode == Mode::Escheat || w.estate.heap.stat(w.hero, Slot::Hp).is_ok());
         }
     }
+}
+
+#[test]
+fn water_heals_and_is_not_wasted() {
+    let mut w = world(1);
+    w.pos = (10, 10);
+    assert!(matches!(w.step(Intent::Move(Dir::Down))[..], [GameEvent::Refused(_)]));
+    w.estate.heap.set_stat(w.hero, Slot::Hp, 4).unwrap();
+    w.step(Intent::Move(Dir::Down));
+    assert_eq!((stat(&w, w.hero, Slot::Hp), w.pos), (30, (10, 10)));
+}
+
+/// Prints how each fight goes for a hero who only attacks. A tuning aid, with loose limits.
+#[test]
+fn fights_are_neither_free_nor_hopeless() {
+    let win_rate = |foe: &str, atk: i16| {
+        let wins = (0..200)
+            .filter(|&seed| {
+                let mut w = world(seed);
+                w.estate.heap.set_stat(w.hero, Slot::Atk, atk).unwrap();
+                let a = duel(&mut w, foe);
+                while matches!(w.mode, Mode::Combat(_)) {
+                    w.step(Intent::Attack);
+                }
+                w.estate.is_living(w.hero) && !w.estate.is_living(a)
+            })
+            .count();
+        println!("{foe:<16} ATK {atk:>2}: {}%", wins / 2);
+        wins / 2
+    };
+    for foe in ["process_server", "zombie_process", "stack_frame", "pallbearer"] {
+        assert!(win_rate(foe, 6) >= 50, "{foe} is too hard");
+    }
+    assert!(win_rate("undertaker", 6) <= 40, "the boss should need more than attacking");
+    assert!(win_rate("undertaker", 18) >= 60, "the goose should be worth it");
 }

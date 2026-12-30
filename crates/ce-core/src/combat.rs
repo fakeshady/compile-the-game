@@ -93,6 +93,7 @@ impl World {
             return;
         }
         let foe = f.acting();
+        self.fight_round = f.round;
         // Eating can fail, so it happens before the round is committed.
         if let Intent::UseItem(n) = intent
             && !self.eat(n, Some(foe))
@@ -123,7 +124,8 @@ impl World {
     fn hero_turn(&mut self, f: &mut Fight, foe: Addr, intent: Intent) -> Option<End> {
         match intent {
             Intent::Attack => {
-                let (damage, crit) = self.hit(self.hero, foe, false);
+                let guarded = self.foe_defends(f);
+                let (damage, crit) = self.hit(self.hero, foe, guarded);
                 let how = if crit { "You find an unhandled case" } else { "You attack" };
                 self.say(format!("{how}. {damage} damage."));
                 let end = self.settle(f);
@@ -144,7 +146,7 @@ impl World {
                 let before = read(self);
                 if self.estate.heap.swap_ptr(self.hero, foe, slot).is_ok() {
                     let after = read(self);
-                    self.out.push(crate::world::GameEvent::Leaked(Some(slot)));
+                    self.out.push(crate::world::GameEvent::Leaked(Some(slot), None));
                     self.alert(format!("SWAP: you trade {} pointers. {before} -> {after}", slot_name(slot)));
                 }
             }
@@ -164,9 +166,13 @@ impl World {
 
     fn foe_turn(&mut self, f: &mut Fight) -> Option<End> {
         let foe = f.acting();
-        let (damage, crit) = self.hit(foe, self.hero, f.defending);
         let content = self.content.clone();
         let index = self.entity(foe).map(|e| e.def)?;
+        if self.foe_defends(f) {
+            self.say(format!("{} folds its arms. DEF doubled this round.", content.actors[index].name));
+            return None;
+        }
+        let (damage, crit) = self.hit(foe, self.hero, f.defending);
         let def = &content.actors[index];
         let attack = def.enemy.as_ref().map_or("looks at you.", |e| &e.attack);
         let crit = if crit { "Critical! " } else { "" };
@@ -178,7 +184,7 @@ impl World {
     fn hit(&mut self, attacker: Addr, defender: Addr, defending: bool) -> (i16, bool) {
         let bonus = if attacker == self.hero { self.atk_bonus() } else { 0 };
         let e = &self.estate;
-        let atk = e.effective(attacker, Slot::Atk) + bonus;
+        let atk = e.effective(attacker, Slot::Atk) + bonus + self.escalation(attacker);
         let def = e.effective(defender, Slot::Def) * if defending { 2 } else { 1 };
         let luck = e.effective(attacker, Slot::Luck).min(50);
         let hp = e.effective(defender, Slot::Hp);
@@ -191,7 +197,17 @@ impl World {
             damage = (damage + 1) / 2;
         }
         let _ = self.estate.heap.set_stat(defender, Slot::Hp, hp.saturating_sub(damage));
+        self.out.push(crate::world::GameEvent::Hit { hero: defender == self.hero, damage });
         (damage, crit)
+    }
+
+    fn foe_defends(&self, f: &Fight) -> bool {
+        self.trick(f.acting()) == Trick::DefendAlternate && f.round.is_multiple_of(2)
+    }
+
+    /// Stack Frames hit harder the longer they are left open.
+    fn escalation(&self, attacker: Addr) -> i16 {
+        if self.trick(attacker) == Trick::Escalate { self.fight_round as i16 - 1 } else { 0 }
     }
 
     fn trick(&self, foe: Addr) -> Trick {
@@ -277,7 +293,11 @@ impl World {
             return None;
         }
         let foe = f.acting();
-        let atk = self.estate.effective(foe, Slot::Atk);
+        if self.foe_defends(f) {
+            return Some("BRACE (DEF x2)".into());
+        }
+        let grown = if self.trick(foe) == Trick::Escalate { f.round as i16 - 1 } else { 0 };
+        let atk = self.estate.effective(foe, Slot::Atk) + grown;
         self.def(foe)?.enemy.as_ref().map(|e| format!("{} (atk {atk})", e.move_name))
     }
 

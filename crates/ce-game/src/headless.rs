@@ -1,9 +1,12 @@
 //! Plays the game without a terminal, so agents and tests can see what it looks like.
 
+use std::fmt::Write;
+
 use anyhow::{Context, bail};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
+use ratatui::style::Color;
 
 use crate::app::App;
 use crate::ui;
@@ -41,6 +44,27 @@ pub fn frame(app: &App) -> anyhow::Result<String> {
     terminal.draw(|f| ui::draw(f, app))?;
     let buf = terminal.backend().buffer();
     Ok(ui::to_text(buf, buf.area))
+}
+
+/// The same frame with 24-bit colour escapes.
+pub fn ansi(app: &App) -> anyhow::Result<String> {
+    let mut terminal = Terminal::new(TestBackend::new(ui::W, ui::H))?;
+    terminal.draw(|f| ui::draw(f, app))?;
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..ui::H {
+        for x in 0..ui::W {
+            let cell = &buf[(x, y)];
+            for (layer, color) in [(38, cell.fg), (48, cell.bg)] {
+                if let Color::Rgb(r, g, b) = color {
+                    write!(out, "\x1b[{layer};2;{r};{g};{b}m")?;
+                }
+            }
+            out.push_str(cell.symbol());
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

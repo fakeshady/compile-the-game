@@ -1,9 +1,9 @@
 //! Draws `App` into exactly 80x24 characters of printable ASCII.
 
 use ce_core::combat::Fight;
-use ce_core::content::{ItemDef, MAP_H, MAP_W, Thing};
+use ce_core::content::{ItemDef, MAP_W};
 use ce_core::heap::{Addr, BLOCKS, ROM_BASE, Slot};
-use ce_core::world::{Kind, MAX_HEIRS, Menu, Mode, slot_name};
+use ce_core::world::{MAX_HEIRS, Menu, Mode, slot_name};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,31 +11,59 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::app::{App, Screen};
 use crate::assets;
+use crate::gfx::{self, Rgb};
 
 pub const W: u16 = 80;
 pub const H: u16 = 24;
 const PANEL_X: u16 = 48;
 const LOG_ROWS: usize = 5;
 
-const PLAIN: Style = Style::new();
-const DIM: Style = Style::new().fg(Color::DarkGray);
-const BRIGHT: Style = Style::new().add_modifier(Modifier::BOLD);
-const WARN: Style = Style::new().fg(Color::Yellow);
-const FOE: Style = Style::new().fg(Color::Red);
-const FRIEND: Style = Style::new().fg(Color::Cyan);
+const INK: Color = Color::Rgb(14, 13, 20);
+const PLAIN: Style = Style::new().fg(Color::Rgb(214, 208, 196));
+const DIM: Style = Style::new().fg(Color::Rgb(124, 120, 138));
+const BRIGHT: Style = Style::new().fg(Color::Rgb(255, 250, 235)).add_modifier(Modifier::BOLD);
+const WARN: Style = Style::new().fg(Color::Rgb(250, 195, 80));
+const FOE: Style = Style::new().fg(Color::Rgb(240, 95, 80));
+const RULE: Style = Style::new().fg(Color::Rgb(112, 92, 78));
+const BOX: Style = Style::new().bg(Color::Rgb(34, 28, 40));
 
-struct Canvas<'a> {
+pub struct Canvas<'a> {
     buf: &'a mut Buffer,
     origin: (u16, u16),
 }
 
 impl Canvas<'_> {
-    fn put(&mut self, x: u16, y: u16, text: &str, style: Style) {
+    pub fn put(&mut self, x: u16, y: u16, text: &str, style: Style) {
         if x < W && y < H {
             let room = (W - x) as usize;
             self.buf.set_stringn(self.origin.0 + x, self.origin.1 + y, text, room, style);
         }
     }
+
+    pub fn cell(&mut self, x: u16, y: u16, glyph: char, style: Style) {
+        self.put(x, y, glyph.encode_utf8(&mut [0; 4]), style);
+    }
+
+    /// A coloured bar with its numbers written on top.
+    fn bar(&mut self, (x, y, width): (u16, u16, u16), value: i32, max: i32, label: &str, color: Rgb) {
+        let filled = (value.max(0) * i32::from(width) + max.max(1) - 1) / max.max(1);
+        for i in 0..width {
+            let written = label.as_bytes().get(i as usize).map(|b| *b as char);
+            let on = i32::from(i) < filled;
+            let (glyph, fg) = match written {
+                Some(c) => (c, Rgb(255.0, 255.0, 255.0)),
+                None => (if on { '=' } else { '-' }, color.times(if on { 1.0 } else { 0.35 })),
+            };
+            let bg = color.times(if on { 0.55 } else { 0.16 });
+            self.cell(x + i, y, glyph, Style::new().fg(fg.color()).bg(bg.color()));
+        }
+    }
+}
+
+/// Green when healthy, red when not.
+fn health(value: i32, max: i32) -> Rgb {
+    let t = (value as f32 / max.max(1) as f32).clamp(0.0, 1.0);
+    Rgb(225.0, 70.0, 60.0).mix(Rgb(90.0, 200.0, 110.0), t)
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -46,23 +74,40 @@ pub fn draw(frame: &mut Frame, app: &App) {
         return;
     }
     let origin = (area.x + (area.width - W) / 2, area.y + (area.height - H) / 2);
+    frame.buffer_mut().set_style(area, Style::new().bg(INK).fg(Color::Rgb(214, 208, 196)));
     let c = &mut Canvas { buf: frame.buffer_mut(), origin };
     match app.screen {
-        Screen::Title => title(c),
+        Screen::Title => title(c, app),
         Screen::Help => help(c),
         Screen::Memory { cursor } => memory(c, app, cursor),
         _ => play(c, app),
     }
 }
 
-fn title(c: &mut Canvas) {
-    for (n, line) in (4..).zip(assets::LOGO.lines()) {
-        c.put(11, n, line, BRIGHT);
+fn title(c: &mut Canvas, app: &App) {
+    gfx::hex_rain(c, app.frame);
+    for (row, line) in (4..).zip(assets::LOGO.lines()) {
+        for (x, glyph) in (11u16..).zip(line.chars()) {
+            // A slow sheen passes across the lettering.
+            let phase = f32::from(x) * 0.09 + f32::from(row) * 0.3 - app.frame as f32 * 0.05;
+            let color = Rgb(235.0, 110.0, 80.0).mix(Rgb(255.0, 225.0, 140.0), (phase.sin() + 1.0) / 2.0);
+            c.cell(x, row, glyph, Style::new().fg(color.color()).bg(INK).add_modifier(Modifier::BOLD));
+        }
     }
-    c.put(20, 13, "error[E0106]: missing lifetime specifier", FOE);
-    c.put(15, 15, "Your great-aunt has died. You are next in the list.", PLAIN);
-    c.put(15, 18, "any key  accept the inheritance", PLAIN);
-    c.put(15, 19, "q        decline it", DIM);
+    let mut line = |x, y, text: &str, style: Style| c.put(x, y, &format!(" {text} "), style.bg(INK));
+    line(19, 13, "error[E0106]: missing lifetime specifier", FOE);
+    line(14, 15, "Your great-aunt has died. You are next in the list.", PLAIN);
+    if app.can_continue {
+        line(14, 18, "c  continue with the inheritance", BRIGHT);
+        line(14, 19, "n  new game (replaces the saved one)", PLAIN);
+        line(14, 20, "q  decline it", DIM);
+    } else {
+        line(14, 18, "any key  accept the inheritance", BRIGHT);
+        line(14, 19, "q        decline it", DIM);
+    }
+    if !app.notice.is_empty() {
+        line(2, 22, &app.notice, WARN);
+    }
 }
 
 fn help(c: &mut Canvas) {
@@ -71,6 +116,8 @@ fn help(c: &mut Canvas) {
         "",
         "You do not HAVE stats. You have pointers to cells that hold them.",
         "The panel shows each pointer, what it reads, and whose cell it is.",
+        "",
+        "Water (~) heals: walk into it. Leaving saves the game.",
         "",
         "Relics (*) are useful, and cursed. Picking one up leaks a pointer,",
         "usually to whoever is standing NEAREST. That part is up to you.",
@@ -81,7 +128,7 @@ fn help(c: &mut Canvas) {
         "  PIN   hold one of your pointers in place until the fight ends.",
         "  SWAP  trade a stat with the enemy. You keep it. For ever.",
         "",
-        "Enemies are in red. Walk into people to talk to them.",
+        "Enemies stand on red. Walk into people to talk to them.",
         "The Notary, in Heapsborough, can put a pointer back.",
     ];
     for (n, line) in (3..).zip(lines) {
@@ -92,11 +139,11 @@ fn help(c: &mut Canvas) {
 
 fn frame_panes(c: &mut Canvas, right: &str) {
     let rule = format!("+{}+", "-".repeat(MAP_W));
-    c.put(0, 1, &format!("{rule}{:-<31}+", format!("-- {right} ")), DIM);
-    c.put(0, 17, &format!("{rule}{}+", "-".repeat(31)), DIM);
+    c.put(0, 1, &format!("{rule}{:-<31}+", format!("-- {right} ")), RULE);
+    c.put(0, 17, &format!("{rule}{}+", "-".repeat(31)), RULE);
     for y in 2..17 {
         for x in [0, 47, 79] {
-            c.put(x, y, "|", DIM);
+            c.put(x, y, "|", RULE);
         }
     }
 }
@@ -105,9 +152,10 @@ fn play(c: &mut Canvas, app: &App) {
     let w = &app.world;
     let zone = &w.content.zones[w.zone];
     if let Mode::Combat(fight) = &w.mode {
-        let bar = gauge(i32::from(fight.cycles), 6, 6);
         c.put(0, 0, &format!(" COMBAT  round {}", fight.round), BRIGHT);
-        c.put(60, 0, &format!("Cycles {bar} {}/6", fight.cycles), BRIGHT);
+        c.put(58, 0, "Cycles", BRIGHT);
+        let label = format!(" {}/6", fight.cycles);
+        c.bar((65, 0, 12), fight.cycles.into(), 6, &label, Rgb(110.0, 170.0, 250.0));
         let name = w.def(fight.acting()).map_or("", |d| &d.name);
         let head = if fight.peeked { format!("PEEK: {name}") } else { name.to_owned() };
         frame_panes(c, &head);
@@ -117,13 +165,16 @@ fn play(c: &mut Canvas, app: &App) {
         c.put(33, 0, &format!("Zone {}: {}", w.zone + 1, zone.name), PLAIN);
         c.put(66, 0, &format!("Heir {} of {MAX_HEIRS}", w.heir), PLAIN);
         frame_panes(c, &format!("THE HEIR @ {:04X}", w.hero.0));
-        map(c, app);
+        gfx::map(c, app);
         hero_panel(c, app);
+        if matches!(w.mode, Mode::Explore) && matches!(app.screen, Screen::Play) {
+            speech(c, app);
+        }
     }
     match (&app.screen, &w.mode) {
         (Screen::Bag { dropping }, _) => bag(c, app, *dropping),
         (Screen::Quit, _) => {
-            popup(c, "LEAVE THE ESTATE?", &["Nothing is saved yet.", "", "y  leave", "other key  stay"])
+            popup(c, "LEAVE THE ESTATE?", &["The game will be saved.", "", "y  leave", "other key  stay"])
         }
         (_, Mode::Menu(m)) => menu(c, m),
         (_, Mode::Escheat) => popup(
@@ -142,40 +193,6 @@ fn play(c: &mut Canvas, app: &App) {
     }
     log(c, app);
     c.put(0, 23, &app.prompt(), DIM);
-}
-
-fn map(c: &mut Canvas, app: &App) {
-    let w = &app.world;
-    let mut plot = |(x, y): (i16, i16), glyph: char, style| {
-        c.put(1 + x as u16, 2 + y as u16, glyph.encode_utf8(&mut [0; 4]), style);
-    };
-    for y in 0..MAP_H as i16 {
-        for x in 0..MAP_W as i16 {
-            let t = w.content.terrain(w.zone, (x, y));
-            plot((x, y), t, if t == '~' { FRIEND } else { DIM });
-        }
-    }
-    for (&glyph, thing) in &w.content.zones[w.zone].things {
-        let shown = match thing {
-            Thing::Sign(_) => '?',
-            Thing::Exit(..) => glyph,
-            _ => continue,
-        };
-        if let Some(at) = w.content.find(w.zone, glyph) {
-            plot(at, shown, WARN);
-        }
-    }
-    for &(_, at, _) in w.floor.iter().filter(|f| f.0 == w.zone) {
-        plot(at, '*', WARN);
-    }
-    for e in w.entities.iter().filter(|e| e.zone == w.zone) {
-        match e.kind {
-            Kind::Corpse => plot(e.pos, '%', DIM),
-            Kind::Enemy => plot(e.pos, w.content.actors[e.def].glyph, FOE),
-            Kind::Resident => plot(e.pos, w.content.actors[e.def].glyph, FRIEND),
-        }
-    }
-    plot(w.pos, '@', BRIGHT);
 }
 
 fn hero_panel(c: &mut Canvas, app: &App) {
@@ -201,12 +218,12 @@ fn hero_panel(c: &mut Canvas, app: &App) {
         c.put(PANEL_X + 30, row, mark, WARN);
     }
     let leaks = app.leaks();
-    c.put(
-        x,
-        11,
-        &format!("leaks  {leaks}/6    {}", gauge(leaks.into(), 6, 6)),
-        if leaks > 0 { WARN } else { PLAIN },
-    );
+    c.put(x, 11, "leaks", PLAIN);
+    c.bar((x + 7, 11, 18), leaks.into(), 6, &format!(" {leaks}/6"), Rgb(230.0, 100.0, 210.0));
+    let hp = i32::from(w.estate.effective(w.hero, Slot::Hp));
+    let max = i32::from(w.estate.effective(w.hero, Slot::MaxHp));
+    c.put(x, 2, "health", PLAIN);
+    c.bar((x + 7, 2, 18), hp, max, &format!(" {hp}/{max}"), health(hp, max));
     let gold = w.estate.gold(w.hero).unwrap_or(0);
     c.put(x, 12, &format!("gold   {gold:<8} v0.{}", w.version), PLAIN);
     let bag = w.bag();
@@ -222,14 +239,30 @@ fn combat(c: &mut Canvas, app: &App, f: &Fight) {
     let heap = &w.estate.heap;
     let foe = f.acting();
     let id = w.def(foe).map_or("", |d| &d.id);
-    for (row, line) in (3..).zip(assets::portrait(id).lines()) {
-        c.put(3, row, line, FOE);
+    // Backdrop: the room, darkening upwards, with a floor to stand on.
+    let base = gfx::backdrop(w.zone);
+    for y in 2..10u16 {
+        let shade = if y == 9 { 0.75 } else { 0.14 + f32::from(y) * 0.035 };
+        for x in 1..=MAP_W as u16 {
+            let glyph = if y == 9 && (x * 7) % 5 == 0 { '_' } else { ' ' };
+            c.cell(x, y, glyph, Style::new().fg(base.times(1.3).color()).bg(base.times(shade).color()));
+        }
+    }
+    let struck = app.foe_hurt.is_some() && app.impact > 7;
+    let shake = u16::from(struck && app.impact % 4 < 2);
+    let bob = u16::from(app.frame % 60 < 30);
+    let skin = if struck { Rgb(255.0, 255.0, 255.0) } else { gfx::actor_color(id) };
+    for (row, line) in (2 + bob..).zip(assets::portrait(id).lines()) {
+        let lead = line.len() - line.trim_start().len();
+        let style = Style::new().fg(skin.color()).add_modifier(Modifier::BOLD);
+        c.put(3 + shake + lead as u16, row, line.trim(), style);
     }
     let shown = f.peeked;
     let foe_hp = i32::from(w.estate.effective(foe, Slot::Hp));
     let foe_max = i32::from(w.estate.effective(foe, Slot::MaxHp));
     let numbers = if shown { format!("{foe_hp}/{foe_max}") } else { "??".into() };
-    c.put(20, 4, &format!("HP {} {numbers}", gauge(foe_hp, foe_max, 10)), PLAIN);
+    c.put(20, 4, "HP", BRIGHT);
+    c.bar((23, 4, 20), foe_hp, foe_max, &format!(" {numbers}"), health(foe_hp, foe_max));
     if let Some(intent) = w.foe_intent(f) {
         c.put(20, 6, &format!("intent: {intent}"), WARN);
     }
@@ -238,7 +271,20 @@ fn combat(c: &mut Canvas, app: &App, f: &Fight) {
     }
     let hp = i32::from(w.estate.effective(w.hero, Slot::Hp));
     let max = i32::from(w.estate.effective(w.hero, Slot::MaxHp));
-    c.put(3, 10, &format!("you  HP {} {hp}/{max}", gauge(hp, max, 10)), BRIGHT);
+    c.put(3, 10, "you", BRIGHT);
+    let hurt = app.hero_hurt.is_some() && app.impact > 7;
+    let color = if hurt { Rgb(255.0, 255.0, 255.0) } else { health(hp, max) };
+    c.bar((8, 10, 30), hp, max, &format!(" {hp}/{max}"), color);
+    if app.impact > 0 {
+        // Damage numbers float up and vanish.
+        let rise = u16::from(app.impact < 9) + u16::from(app.impact < 4);
+        if let Some(n) = app.foe_hurt {
+            c.put(17, 5 - rise, &format!("-{n}"), WARN.add_modifier(Modifier::BOLD));
+        }
+        if let Some(n) = app.hero_hurt {
+            c.put(40, 10, &format!("-{n}"), FOE.add_modifier(Modifier::BOLD));
+        }
+    }
     c.put(3, 12, "[a] ATTACK        [d] DEFEND", PLAIN);
     c.put(3, 13, "[1] PEEK   1cyc   [2] PIN    2cyc", PLAIN);
     c.put(3, 14, &format!("[3] SWAP   {}cyc   [i] ITEM", w.swap_cost()), PLAIN);
@@ -270,21 +316,40 @@ fn combat(c: &mut Canvas, app: &App, f: &Fight) {
     }
 }
 
-fn gauge(value: i32, max: i32, width: i32) -> String {
-    let filled = if value <= 0 { 0 } else { (value * width / max.max(1)).clamp(1, width) } as usize;
-    format!("[{}{}]", "#".repeat(filled), "-".repeat(width as usize - filled))
-}
-
 /// A box over the left pane. Lines may be up to 42 characters.
 fn popup(c: &mut Canvas, title: &str, lines: &[&str]) {
     let rule = format!("+{}+", "-".repeat(44));
-    c.put(1, 3, &rule, WARN);
-    c.put(1, 4, &format!("| {title:<42.42} |"), WARN);
-    c.put(1, 5, &rule, WARN);
+    let edge = WARN.patch(BOX);
+    c.put(1, 3, &rule, edge);
+    c.put(1, 4, &format!("| {title:<42.42} |"), edge);
+    c.put(1, 5, &rule, edge);
     for (row, line) in (6..).zip(lines) {
-        c.put(1, row, &format!("| {line:<42.42} |"), PLAIN);
+        c.put(1, row, &format!("| {line:<42.42} |"), PLAIN.patch(BOX));
+        c.put(1, row, "|", edge);
+        c.put(46, row, "|", edge);
     }
-    c.put(1, 6 + lines.len() as u16, &rule, WARN);
+    c.put(1, 6 + lines.len() as u16, &rule, edge);
+}
+
+/// Whoever spoke last, face and all, on the half of the map you are not standing in.
+fn speech(c: &mut Canvas, app: &App) {
+    let Some((who, words)) = &app.speech else { return };
+    let def = &app.world.content.actors[*who];
+    let color = Style::new().fg(gfx::actor_color(&def.id).color()).patch(BOX);
+    let top = if app.world.pos.1 >= 8 { 2 } else { 10 };
+    let rule = format!("+{}+", "-".repeat(MAP_W - 2));
+    c.put(1, top, &rule, color);
+    for y in top + 1..top + 7 {
+        c.put(1, y, &format!("|{}|", " ".repeat(MAP_W - 2)), color);
+    }
+    c.put(1, top + 7, &rule, color);
+    c.put(4, top, &format!(" {} ", def.name), color.add_modifier(Modifier::BOLD));
+    for (y, line) in (top + 1..top + 7).zip(assets::portrait(&def.id).lines()) {
+        c.put(2, y, line, color.add_modifier(Modifier::BOLD));
+    }
+    for (y, line) in (top + 2..top + 7).zip(wrap(words, 27)) {
+        c.put(18, y, line.trim(), BRIGHT.patch(BOX));
+    }
 }
 
 fn menu(c: &mut Canvas, m: &Menu) {

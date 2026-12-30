@@ -12,7 +12,9 @@ cargo run --release -p ce-game
 
 Add `-- --mute` for silence, or `-- --seed 42` for a fixed game. Press `F1` in the game for help.
 
-Zones 1 and 2 are playable so far. There is no saving yet.
+Zones 1 to 3 are playable so far. The game saves when you change zone, die or quit.
+
+It looks best in Windows Terminal, or any terminal with 24-bit colour.
 
 ## For developers
 
