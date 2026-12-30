@@ -1,0 +1,265 @@
+//! Four-voice chiptune synth. Pure: no devices, no threads, no clocks.
+
+pub const SAMPLE_RATE: u32 = 44_100;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wave {
+    Pulse(f32),
+    Triangle,
+    Noise,
+}
+
+/// "C-4", "F#3" -> Hz. "---" (rest) and "..." (hold) are handled by the sequencer.
+pub fn note_hz(name: &str) -> Option<f32> {
+    let b = name.as_bytes();
+    if b.len() != 3 {
+        return None;
+    }
+    let semitone = match (b[0], b[1]) {
+        (b'C', b'-') => 0,
+        (b'C', b'#') => 1,
+        (b'D', b'-') => 2,
+        (b'D', b'#') => 3,
+        (b'E', b'-') => 4,
+        (b'F', b'-') => 5,
+        (b'F', b'#') => 6,
+        (b'G', b'-') => 7,
+        (b'G', b'#') => 8,
+        (b'A', b'-') => 9,
+        (b'A', b'#') => 10,
+        (b'B', b'-') => 11,
+        _ => return None,
+    };
+    let octave = (b[2] as char).to_digit(10)? as i32;
+    let midi = (octave + 1) * 12 + semitone;
+    Some(440.0 * 2f32.powf((midi - 69) as f32 / 12.0))
+}
+
+#[derive(Clone, Debug)]
+pub struct Voice {
+    pub wave: Wave,
+    pub hz: f32,
+    pub gain: f32,
+    pub decay: f32,
+    phase: f32,
+    env: f32,
+    lfsr: u16,
+}
+
+impl Voice {
+    pub fn new(wave: Wave, gain: f32, decay: f32) -> Self {
+        Self {
+            wave,
+            hz: 0.0,
+            gain,
+            decay,
+            phase: 0.0,
+            env: 0.0,
+            lfsr: 1,
+        }
+    }
+
+    pub fn trigger(&mut self, hz: f32) {
+        self.hz = hz;
+        self.env = 1.0;
+    }
+    pub fn release(&mut self) {
+        self.env = 0.0;
+    }
+
+    pub fn next_sample(&mut self) -> f32 {
+        self.phase += self.hz / SAMPLE_RATE as f32;
+        if self.phase >= 1.0 {
+            self.phase = self.phase.fract();
+            // 15-bit LFSR, clocked once per period, like the NES noise channel.
+            let bit = (self.lfsr ^ (self.lfsr >> 1)) & 1;
+            self.lfsr = (self.lfsr >> 1) | (bit << 14);
+        }
+        let raw = match self.wave {
+            Wave::Pulse(duty) => {
+                if self.phase < duty {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            // 16 amplitude levels: the audible stair-steps are the point.
+            Wave::Triangle => ((1.0 - 4.0 * (self.phase - 0.5).abs()) * 7.5).round() / 7.5,
+            Wave::Noise => {
+                if self.lfsr & 1 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+        };
+        let out = raw * self.env * self.gain;
+        self.env = (self.env - self.decay / SAMPLE_RATE as f32).max(0.0);
+        out
+    }
+}
+
+/// Text tracker: one line per row, four columns (pulse A, pulse B, triangle, noise).
+pub struct Song {
+    rows: Vec<[Cell; 4]>,
+    samples_per_row: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cell {
+    Note(f32),
+    Rest,
+    Hold,
+}
+
+impl Song {
+    /// `bpm` counts quarter notes; one row is a sixteenth.
+    pub fn parse(bpm: u32, text: &str) -> Result<Self, String> {
+        let mut rows = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split(';').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cells = line
+                .split_whitespace()
+                .map(|c| match c {
+                    "---" => Ok(Cell::Rest),
+                    "..." => Ok(Cell::Hold),
+                    _ => note_hz(c)
+                        .map(Cell::Note)
+                        .ok_or(format!("line {}: bad note `{c}`", n + 1)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.push(
+                cells
+                    .try_into()
+                    .map_err(|_| format!("line {}: need 4 columns", n + 1))?,
+            );
+        }
+        if rows.is_empty() || bpm == 0 {
+            return Err("empty song or zero bpm".into());
+        }
+        Ok(Self {
+            rows,
+            samples_per_row: SAMPLE_RATE * 60 / bpm / 4,
+        })
+    }
+
+    pub fn loop_samples(&self) -> usize {
+        self.rows.len() * self.samples_per_row as usize
+    }
+}
+
+pub struct Player {
+    song: Song,
+    voices: [Voice; 4],
+    row: usize,
+    tick: u32,
+    corruption: u8,
+}
+
+impl Player {
+    pub fn new(song: Song) -> Self {
+        let voices = [
+            Voice::new(Wave::Pulse(0.25), 0.20, 2.5),
+            Voice::new(Wave::Pulse(0.50), 0.14, 3.5),
+            Voice::new(Wave::Triangle, 0.30, 1.2),
+            Voice::new(Wave::Noise, 0.10, 14.0),
+        ];
+        Self {
+            song,
+            voices,
+            row: 0,
+            tick: 0,
+            corruption: 0,
+        }
+    }
+
+    /// 0..=6: how many of the hero's six stat pointers are not their own.
+    pub fn set_corruption(&mut self, leaked: u8) {
+        self.corruption = leaked.min(6);
+    }
+
+    /// Pointer leaks reach the band too: voices start reading each other's columns.
+    fn column_for(&self, voice: usize) -> usize {
+        match (self.corruption, voice) {
+            (2.., 0) => 1,
+            (2.., 1) => 0,
+            _ => voice,
+        }
+    }
+}
+
+impl Iterator for Player {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.tick == 0 {
+            let row = self.song.rows[self.row];
+            let detune = 1.0 + 0.004 * self.corruption as f32;
+            for v in 0..4 {
+                match row[self.column_for(v)] {
+                    Cell::Note(hz) => self.voices[v].trigger(if v == 1 { hz * detune } else { hz }),
+                    Cell::Rest => self.voices[v].release(),
+                    Cell::Hold => {}
+                }
+            }
+            self.row = (self.row + 1) % self.song.rows.len();
+        }
+        self.tick = (self.tick + 1) % self.song.samples_per_row;
+        Some(
+            self.voices
+                .iter_mut()
+                .map(Voice::next_sample)
+                .sum::<f32>()
+                .clamp(-1.0, 1.0),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TITLE: &str = include_str!("../../ce-game/assets/music/title.trk");
+
+    #[test]
+    fn a4_is_440() {
+        assert!((note_hz("A-4").unwrap() - 440.0).abs() < 0.01);
+        assert_eq!(note_hz("H-4"), None);
+    }
+
+    #[test]
+    fn title_is_audible_deterministic_and_never_clips() {
+        let render = |leaks| {
+            let song = Song::parse(112, TITLE).unwrap();
+            let len = song.loop_samples();
+            let mut p = Player::new(song);
+            p.set_corruption(leaks);
+            p.take(len).collect::<Vec<f32>>()
+        };
+        let clean = render(0);
+        assert_eq!(clean, render(0));
+        assert_ne!(clean, render(3));
+        let peak = clean.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let rms = (clean.iter().map(|s| s * s).sum::<f32>() / clean.len() as f32).sqrt();
+        assert!(peak < 1.0, "peak {peak}");
+        assert!(rms > 0.05, "rms {rms}");
+        eprintln!(
+            "rows={} secs={:.1} peak={peak:.2} rms={rms:.2}",
+            clean.len(),
+            clean.len() as f32 / 44100.0
+        );
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        assert!(
+            Song::parse(120, "C-4 --- ---")
+                .err()
+                .unwrap()
+                .contains("line 1")
+        );
+    }
+}
