@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use ce_core::combat::Fight;
 use ce_core::content::{ItemDef, MAP_H, MAP_W, Thing};
-use ce_core::heap::{Addr, BLOCKS, ROM_BASE, Slot};
+use ce_core::heap::{Addr, BLOCKS, FLAGS, ROM_BASE, Slot};
+use ce_core::leak::Pos;
+use ce_core::quest::Status;
 use ce_core::world::{Ending, Kind, MAX_HEIRS, Mode, slot_name};
 
-use crate::app::{App, Screen};
+use crate::app::{App, Click, Key, Screen, VERBS, Verb};
 use crate::canvas::{Canvas, H, Light, W, lit, mix, shade};
 use crate::sprites::Sheet;
 
@@ -36,6 +38,9 @@ pub struct View {
     seen: BTreeMap<Addr, (f32, f32)>,
     hero: (f32, f32),
     camera: f32,
+    /// What the mouse would hit, as of the last `draw`: x, y, width, height. Later ones win.
+    hot: Vec<((i32, i32, i32, i32), Click)>,
+    map_open: bool,
 }
 
 /// A stable number per position, so textures stay put.
@@ -203,6 +208,8 @@ impl View {
             seen: BTreeMap::new(),
             hero: (0.0, 0.0),
             camera: 0.0,
+            hot: Vec::new(),
+            map_open: false,
         };
         view.tick(app);
         Ok(view)
@@ -231,11 +238,40 @@ impl View {
         self.camera = if jump { want } else { self.camera + (want - self.camera) * 0.15 };
     }
 
+    /// What is under this pixel.
+    pub fn at(&self, (px, py): (i32, i32)) -> Option<Click> {
+        let inside = |&&((x, y, w, h), _): &&((i32, i32, i32, i32), Click)| {
+            (x..x + w).contains(&px) && (y..y + h).contains(&py)
+        };
+        if let Some(&(_, what)) = self.hot.iter().rev().find(inside) {
+            return Some(what);
+        }
+        let on_map = self.map_open && (0..VIEW_W).contains(&px) && (0..VIEW_H).contains(&py);
+        let cam = self.camera.round() as i32;
+        on_map.then_some(Click::Tile((((px + cam) / TILE) as i16, (py / TILE) as i16)))
+    }
+
+    /// A column of choices, each a line that can be clicked.
+    fn list(&mut self, app: &App, x: i32, y: i32, width: i32, step: i32) {
+        for (n, line) in app.choices().iter().enumerate() {
+            let top = y + n as i32 * step;
+            let lit = app.focus == Some(n);
+            if lit {
+                self.canvas.fill(x - 5, top - 3, width, step - 1, 0x6a4a78);
+            }
+            self.canvas.label(x, top, &format!("{}  {line}", n + 1), if lit { WARN } else { PLAIN });
+            self.hot.push(((x - 5, top - 3, width, step), Click::Pick(n)));
+        }
+    }
+
     pub fn draw(&mut self, app: &App) {
+        self.hot.clear();
+        self.map_open = matches!(app.screen, Screen::Play) && app.world.mode == Mode::Explore;
         self.canvas.fill(0, 0, W, H, INK);
         match app.screen {
             Screen::Title => return self.title(app),
             Screen::Help => return self.help(),
+            Screen::Quests => return self.quests(app),
             Screen::Memory { cursor } => return self.memory(app, cursor),
             _ => {}
         }
@@ -368,10 +404,59 @@ impl View {
                 self.canvas.fill(x + 4 + i, y + i, 8 - 2 * i, 1, LEAK);
             }
         }
+        for e in w.entities.iter().filter(|e| e.zone == w.zone && e.kind == Kind::Resident) {
+            if let Some(mark) = w.quest_mark(e.def) {
+                let p = self.seen.get(&e.addr).copied().unwrap_or(float(e.pos));
+                let (px, py) = at(p.0, p.1);
+                let bob = i32::from(app.frame % 40 < 20);
+                big_label(&mut self.canvas, px + 10, py - 11 - bob, &mark.to_string(), WARN);
+            }
+        }
         self.beam(app, cam);
         self.canvas.label(6, 6, &zone.name, PLAIN);
+        if let Some(Click::Tile(p)) = app.hover.filter(|_| self.map_open) {
+            self.pointer(app, p, cam);
+        }
         self.canvas.unclip();
         self.canvas.fill(0, VIEW_H - 1, VIEW_W, 1, INK);
+    }
+
+    /// Outlines the tile under the mouse and says what a click would do.
+    fn pointer(&mut self, app: &App, p: Pos, cam: i32) {
+        let w = &app.world;
+        let thing = (w.content.zones[w.zone].things.iter())
+            .find(|(g, _)| w.content.find(w.zone, **g) == Some(p))
+            .map(|(_, t)| t);
+        let item = w.floor.iter().find(|f| f.0 == w.zone && f.1 == p).map(|f| &w.content.items[f.2]);
+        let what = if let Some(e) = w.entities.iter().find(|e| e.zone == w.zone && e.pos == p) {
+            let name = &w.content.actors[e.def].name;
+            match e.kind {
+                Kind::Resident => format!("Talk to {name}"),
+                Kind::Enemy => format!("Fight {name}"),
+                Kind::Corpse => "A late relative".into(),
+            }
+        } else if p == w.pos {
+            "Wait a turn".into()
+        } else if let Some(Thing::Exit(zone, _) | Thing::Gate(zone, ..)) = thing {
+            format!("To {}", w.content.zones[*zone].name)
+        } else if let Some(Thing::Sign(_)) = thing {
+            "Read".into()
+        } else if let Some(item) = item {
+            (if matches!(item, ItemDef::Food { .. }) { "Take the biscuit" } else { "Take the relic" }).into()
+        } else if w.content.terrain(w.zone, p) == '~' {
+            "Drink".into()
+        } else if w.content.walkable(w.zone, p) {
+            String::new()
+        } else {
+            return;
+        };
+        let (x, y) = (i32::from(p.0) * TILE - cam, i32::from(p.1) * TILE);
+        for (dx, dy, dw, dh) in [(0, 0, 16, 1), (0, 15, 16, 1), (0, 0, 1, 16), (15, 0, 1, 16)] {
+            self.canvas.fill(x + dx, y + dy, dw, dh, WARN);
+        }
+        let width = what.len() as i32 * 8;
+        let left = (x + 8 - width / 2).clamp(4, VIEW_W - width - 4);
+        self.canvas.label(left, if y < 200 { y + 20 } else { y - 12 }, &what, WARN);
     }
 
     fn tile(&mut self, app: &App, m: &Mood, tx: i32, ty: i32, cam: i32) {
@@ -493,6 +578,10 @@ impl View {
         if w.atk_bonus() != 0 {
             c.text(x, 140, &format!("Relics add +{} ATK", w.atk_bonus()), WARN);
         }
+        if self.map_open {
+            self.hot.push(((VIEW_W, 48, W - VIEW_W, 96), Click::Key(Key::Tab)));
+            self.hot.push(((VIEW_W, 168, W - VIEW_W, 40), Click::Key(Key::Char('i'))));
+        }
         let leaks = i32::from(app.leaks());
         c.text(x, 154, "LEAKS", if leaks > 0 { LEAK } else { DIM });
         c.bar(x + 48, 152, 136, (leaks, 6), &format!("{leaks}/6"), 0xb04890);
@@ -600,23 +689,25 @@ impl View {
             }
         }
         let swap = w.swap_cost().to_string();
-        let verbs = [
-            ("a", "ATTACK", ""),
-            ("d", "DEFEND", ""),
-            ("i", "ITEM", ""),
-            ("f", "FLEE", ""),
-            ("1", "PEEK", "1"),
-            ("2", "PIN", "2"),
-            ("3", "SWAP", &swap),
-        ];
+        let ready = matches!(app.screen, Screen::Play) && app.choosing.is_none();
         let mut x = 2;
-        for (key, name, cost) in verbs {
+        for (n, name) in VERBS.into_iter().enumerate() {
+            let cost = ["", "", "", "", "1", "2", &swap][n];
             let word = name.len() as i32 * 8;
             let width = word + if cost.is_empty() { 20 } else { 30 };
-            c.panel(x, 218, width, 18, if cost.is_empty() { 0x4a3a58 } else { 0x2c4a90 }, EDGE);
-            c.text(x + 5, 223, key, WARN);
+            let lit = ready && app.focus == Some(n);
+            let face = match (lit, cost.is_empty()) {
+                (true, _) => 0x9a5a48,
+                (_, true) => 0x4a3a58,
+                _ => 0x2c4a90,
+            };
+            c.panel(x, 218, width, 18, face, if lit { WARN } else { EDGE });
+            c.text(x + 5, 223, &(n + 1).to_string(), WARN);
             c.text(x + 15, 223, name, PLAIN);
             c.text(x + 17 + word, 223, cost, 0x9cc4ff);
+            if ready {
+                self.hot.push(((x, 214, width + 2, 26), Click::Pick(n)));
+            }
             x += width + 2;
         }
         c.unclip();
@@ -631,9 +722,21 @@ impl View {
         c.text(x, 9, &format!("ROUND {}", f.round), PLAIN);
         c.text(x + 48, 24, "THEIRS", BAD);
         c.text(x + 120, 24, "YOURS", PLAIN);
-        for (y, slot) in (38..).step_by(25).zip(Slot::ALL) {
-            c.fill(x - 3, y - 3, 190, 23, if app.changed == Some(slot) { 0x6a2c5a } else { 0x2e2438 });
+        let choosing = app.choosing.is_some() && matches!(app.screen, Screen::Play);
+        for (n, slot) in Slot::ALL.into_iter().enumerate() {
+            let y = 38 + n as i32 * 25;
+            let lit = choosing && app.focus == Some(n);
+            let face = match (lit, app.changed == Some(slot)) {
+                (true, _) => 0x9a5a48,
+                (_, true) => 0x6a2c5a,
+                _ => 0x2e2438,
+            };
+            c.fill(x - 3, y - 3, 190, 23, face);
             c.text(x, y, slot_name(slot), WARN);
+            if choosing {
+                c.text(x, y + 9, &(n + 1).to_string(), PLAIN);
+                self.hot.push(((x - 3, y - 3, 190, 25), Click::Pick(n)));
+            }
             for (who, dx) in [(f.acting(), 48), (w.hero, 120)] {
                 if who != w.hero && !f.peeked {
                     c.text(x + dx, y, "????", DIM);
@@ -651,9 +754,12 @@ impl View {
         if w.atk_bonus() != 0 {
             c.text(x, 190, &format!("Relics add +{} ATK", w.atk_bonus()), WARN);
         }
-        for (y, line) in
-            [(202, "SWAP trades a row, for"), (212, "good. PIN stops that."), (224, "HP is never for sale.")]
-        {
+        let advice = match app.choosing {
+            Some(Verb::Pin) => ["Hold which of yours?", "Pick a row above.", "Esc to think again."],
+            Some(Verb::Swap) => ["Trade which stat?", "Pick a row above.", "Esc to think again."],
+            None => ["SWAP trades a row, for", "good. PIN stops that.", "HP is never for sale."],
+        };
+        for (y, line) in [202, 212, 224].into_iter().zip(advice) {
             c.text(x, y, line, DIM);
         }
     }
@@ -663,7 +769,16 @@ impl View {
     fn log(&mut self, app: &App) {
         let c = &mut self.canvas;
         c.panel(0, VIEW_H, W, H - VIEW_H, FACE, EDGE);
-        c.text(8, H - 13, app.prompt().trim(), DIM);
+        let (reminder, buttons) = app.buttons();
+        c.text(8, H - 13, reminder, DIM);
+        let mut x = 20 + reminder.len() as i32 * 8;
+        for (name, key) in buttons {
+            let (width, lit) = (name.len() as i32 * 8 + 6, app.hover == Some(Click::Key(key)));
+            c.fill(x, H - 17, width, 14, if lit { 0x9a5a48 } else { 0x4a3a58 });
+            c.text(x + 3, H - 13, name, PLAIN);
+            self.hot.push(((x, H - 19, width, 19), Click::Key(key)));
+            x += width + 3;
+        }
         let speaking = matches!(app.world.mode, Mode::Explore | Mode::Menu(_));
         if let Some((who, words)) = app.speech.as_ref().filter(|_| speaking) {
             let def = &app.world.content.actors[*who];
@@ -677,7 +792,8 @@ impl View {
             // Anything else that just happened still gets said.
             let rest = app.log.iter().skip(app.fresh).filter(|l| !l.contains(words.as_str()));
             for (y, line) in (VIEW_H + 68..).step_by(12).zip(rest.take(2)) {
-                c.text(104, y, line.get(..66.min(line.len())).unwrap_or(line).trim(), DIM);
+                let color = if line.starts_with(" !") { LEAK } else { DIM };
+                c.text(104, y, line.get(..66.min(line.len())).unwrap_or(line).trim(), color);
             }
             return;
         }
@@ -698,62 +814,35 @@ impl View {
     }
 
     fn popups(&mut self, app: &App) {
-        let w = &app.world;
-        let numbered = |options: &[String]| -> Vec<String> {
-            options.iter().enumerate().map(|(n, o)| format!("{}  {o}", n + 1)).collect()
-        };
-        let (title, lines) = match (&app.screen, &w.mode) {
-            (Screen::Quit, _) => (
-                "LEAVE THE ESTATE?".into(),
-                vec![
-                    "The game will be saved.".into(),
-                    String::new(),
-                    "y  leave      any other key  stay".into(),
-                ],
-            ),
-            (Screen::Bag { dropping }, _) => {
-                let mut lines: Vec<String> = w
-                    .bag()
-                    .into_iter()
-                    .map(|(pocket, item, def)| {
-                        let def = &w.content.items[def];
-                        let note = match def {
-                            ItemDef::Food { heal, .. } => format!("+{heal} HP x{}", w.charges(item)),
-                            ItemDef::Relic { .. } => "relic".into(),
-                        };
-                        format!("{}  {:<22} {note}", pocket + 1, def.name())
-                    })
-                    .collect();
-                if lines.is_empty() {
-                    lines.push("Eight pointers to nothing.".into());
-                }
-                lines.push(String::new());
-                lines.push(if *dropping { "x  use instead" } else { "x  drop instead" }.into());
-                (if *dropping { "BAG - DROP WHICH?" } else { "BAG - USE WHICH?" }.to_owned(), lines)
-            }
-            (_, Mode::Menu(menu)) => (menu.title.clone(), numbered(&menu.options)),
-            (_, Mode::Escheat) => {
-                let letter = [
-                    "Dear Mx. Haep,",
-                    "",
-                    "Having run out of you, the estate of",
-                    "Mallory Heap passes to the state.",
-                    "",
-                    "We are sorry for your loss, which is total.",
-                ];
-                ("NOTICE OF ESCHEAT".into(), letter.map(String::from).to_vec())
-            }
+        let letter = [
+            "Dear Mx. Haep,",
+            "",
+            "Having run out of you, the estate of",
+            "Mallory Heap passes to the state.",
+            "",
+            "We are sorry for your loss, which is total.",
+            "",
+        ];
+        let (title, above): (&str, &[&str]) = match (&app.screen, &app.world.mode) {
+            (Screen::Pause, _) => ("PAUSED. THE DEAD ARE PATIENT.", &[]),
+            (Screen::Bag { dropping: true }, _) => ("BAG - DROP WHICH?", &[]),
+            (Screen::Bag { .. }, _) => ("BAG - USE WHICH?", &[]),
+            (_, Mode::Menu(menu)) => (&menu.title, &[]),
+            (_, Mode::Escheat) => ("NOTICE OF ESCHEAT", &letter),
             _ => return,
         };
-        let c = &mut self.canvas;
-        let height = 36 + lines.len() as i32 * 14;
+        let rows = (above.len() + app.choices().len()) as i32;
+        let height = 38 + rows * 15;
         let (x, y) = (32, (VIEW_H - height) / 2);
+        self.hot.clear();
+        let c = &mut self.canvas;
         c.tint(0, 0, VIEW_W, VIEW_H, INK, 0.45);
         c.panel(x, y, 376, height, 0x2e2438, WARN);
-        c.text(x + 12, y + 10, &title, WARN);
-        for (row, line) in (y + 28..).step_by(14).zip(&lines) {
+        c.text(x + 12, y + 10, title, WARN);
+        for (row, line) in (y + 30..).step_by(15).zip(above) {
             c.text(x + 12, row, line, PLAIN);
         }
+        self.list(app, x + 12, y + 30 + above.len() as i32 * 15, 362, 15);
     }
 
     // --- whole screens ---------------------------------------------------------
@@ -801,15 +890,9 @@ impl View {
         c.label(62, 118, "error[E0106]: missing lifetime specifier", 0xf0a090);
         let dead = app.predecessor.as_deref().unwrap_or("Your great-aunt");
         c.label(62, 140, &format!("{dead} has died. You are next."), PLAIN);
-        let lines: &[&str] = if app.can_continue {
-            &["c  continue with the inheritance", "n  new game (replaces the saved one)", "q  decline it"]
-        } else {
-            &["any key  accept the inheritance", "q        decline it"]
-        };
-        for (y, line) in (166..).step_by(14).zip(lines) {
-            c.label(62, y, line, if y == 166 { WARN } else { PLAIN });
-        }
-        c.label(8, H - 14, "- + volume   m mute   r reduced flashing", DIM);
+        self.list(app, 62, 166, 300, 15);
+        let c = &mut self.canvas;
+        c.label(8, H - 14, "WASD or arrows + E, or the mouse    - + volume   M mute   R less flashing", DIM);
         if !app.notice.is_empty() {
             c.label(8, H - 30, &app.notice, WARN);
         }
@@ -850,7 +933,7 @@ impl View {
             }
             y += if lines.len() > 8 { 3 } else { 12 };
         }
-        c.label(24, H - 16, "q  close the estate", PLAIN);
+        self.list(app, 24, H - 16, 180, 14);
     }
 
     fn help(&mut self) {
@@ -871,15 +954,55 @@ impl View {
             "  SWAP  trade a stat with the enemy. You keep it. For ever.",
             "",
             "Walk into people to talk, into water to heal, into trouble to fight.",
+            "!  has a quest for you    ?  is waiting for you. Talk to them again.",
             "The Notary, in Heapsborough, can put a pointer back.",
             "",
-            "arrows or hjkl move    e talk    . wait    i bag    Tab memory",
-            "- + volume    m mute    r reduced flashing    Esc quit (this saves)",
+            "WASD/arrows move   E talk   Space wait   I bag   J quests   Tab memory",
+            "MOUSE  click to walk, talk, fight or pick. Right click goes back.",
+            "- + volume    M mute    R less flashing    Esc menu (leaving saves)",
         ];
-        for (y, line) in (50..).step_by(16).zip(lines) {
+        for (y, line) in (46..).step_by(15).zip(lines) {
             c.text(24, y, line, PLAIN);
         }
-        c.text(24, H - 20, "any key  back to the paperwork", DIM);
+        c.text(24, H - 20, "any key or click  back to the paperwork", DIM);
+        self.hot.push(((0, 0, W, H), Click::Key(Key::Esc)));
+    }
+
+    fn quests(&mut self, app: &App) {
+        let w = &app.world;
+        self.hot.push(((0, 0, W, H), Click::Key(Key::Esc)));
+        let c = &mut self.canvas;
+        c.panel(0, 0, W, H, FACE, EDGE);
+        c.text_scaled(24, 14, "JOURNAL", WARN, 2);
+        let mut known: Vec<_> = (w.content.quests.iter().enumerate())
+            .map(|(n, q)| (w.quest_status(n), n, q))
+            .filter(|k| k.0 != Status::Unknown)
+            .collect();
+        let total = w.content.quests.len();
+        let done = known.iter().filter(|k| k.0 == Status::Done).count();
+        c.text(400, 20, &format!("{done} of {total} settled"), DIM);
+        // Whatever can be handed in comes first, and whatever is over comes last.
+        known.sort_by_key(|k| match k.0 {
+            Status::Ready => 0,
+            Status::Active => 1,
+            _ => 2,
+        });
+        if known.is_empty() {
+            c.text(24, 50, "Nobody has asked you for anything yet.", PLAIN);
+            c.text(24, 66, "Talk to people twice. A ! means they have something to ask.", DIM);
+        }
+        for (y, (status, n, quest)) in (44..).step_by(27).zip(known) {
+            let color = match status {
+                Status::Ready => WARN,
+                Status::Active => PLAIN,
+                _ => 0x6e677c,
+            };
+            let from = w.content.actor(&quest.giver).map_or("", |a| &w.content.actors[a].name);
+            c.text(24, y, &format!("{}  ({from})", quest.title), color);
+            let dim = if status == Status::Active || status == Status::Ready { DIM } else { 0x6e677c };
+            c.text(24, y + 11, w.quest_hint(n), dim);
+        }
+        c.text(24, H - 14, "J, Esc or click  close", DIM);
     }
 
     fn memory(&mut self, app: &App, cursor: u16) {
@@ -902,6 +1025,7 @@ impl View {
                 let at = Addr(base + col * 2);
                 let word = heap.read(at).map_or("----".into(), |v| format!("{v:04X}"));
                 let x = 68 + i32::from(col) * 48;
+                self.hot.push(((x - 8, y - 4, 48, 15), Click::Cell(at.0)));
                 let mine = yours.contains(&at);
                 if mine {
                     c.fill(x - 4, y - 3, 40, 14, 0x6a2c5a);
@@ -934,6 +1058,10 @@ impl View {
             Err(fault) => fault.to_string(),
         };
         c.text(12, 292, &value, WARN);
+        if let Some(quest) = cursor.checked_sub(FLAGS.base).and_then(|n| w.content.quests.get(n as usize / 2))
+        {
+            c.text(12, 308, &format!("Quest flag: {}", quest.title), PLAIN);
+        }
         let mut readers = Vec::new();
         for actor in w.estate.living() {
             for slot in Slot::ALL {
@@ -946,7 +1074,18 @@ impl View {
         if !readers.is_empty() {
             c.text(12, 308, &format!("Read by: {}", readers.join(", ")), PLAIN);
         }
-        c.text(12, H - 18, "arrows move   PgUp/PgDn page   Enter follow pointer   Tab close", DIM);
+        c.text(12, H - 18, "WASD or click  move    E or click again  follow", DIM);
+        for (x, name, key) in [
+            (404, "PgUp", Key::PageUp),
+            (446, "PgDn", Key::PageDown),
+            (488, "E follow", Key::Enter),
+            (562, "Tab close", Key::Tab),
+        ] {
+            let (width, lit) = (name.len() as i32 * 8 + 6, app.hover == Some(Click::Key(key)));
+            c.fill(x - 3, H - 22, width, 14, if lit { 0x3d7a5a } else { 0x24443a });
+            c.text(x, H - 18, name, PLAIN);
+            self.hot.push(((x - 3, H - 24, width, 18), Click::Key(key)));
+        }
     }
 }
 

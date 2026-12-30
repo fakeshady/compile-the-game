@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
-use minifb::{KeyRepeat, Scale, ScaleMode, Window, WindowOptions};
+use minifb::{CursorStyle, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 
-use crate::app::{App, Key};
+use crate::app::{App, Click, Key, Screen};
 use crate::audio::Audio;
 use crate::scene::View;
 
@@ -36,7 +36,7 @@ struct Cli {
 enum Command {
     /// Run without a window, for tests and agents.
     Headless {
-        /// For example "space down*2 right*12 e tab"
+        /// For example "space s*2 d*12 e tab click:300,120 back"
         #[arg(long, default_value = "")]
         keys: String,
         /// Start in this zone (1 is the first) instead of at the title.
@@ -74,9 +74,7 @@ fn main() -> anyhow::Result<()> {
         if let Some(id) = fight {
             headless::pick_fight(&mut app, &id, weak)?;
         }
-        for key in headless::parse_keys(&keys)? {
-            app.key(key);
-        }
+        headless::play(&mut app, &headless::parse_keys(&keys)?)?;
         if let Some(path) = png {
             std::fs::write(path, headless::picture(&mut app, ticks)?.canvas.png()?)?;
         }
@@ -122,25 +120,31 @@ fn translate(key: minifb::Key) -> Option<Key> {
         K::Key6 | K::NumPad6 => Key::Char('6'),
         K::Key7 | K::NumPad7 => Key::Char('7'),
         K::Key8 | K::NumPad8 => Key::Char('8'),
+        K::Key9 | K::NumPad9 => Key::Char('9'),
         K::A => Key::Char('a'),
-        K::C => Key::Char('c'),
         K::D => Key::Char('d'),
         K::E => Key::Char('e'),
-        K::F => Key::Char('f'),
-        K::H => Key::Char('h'),
         K::I => Key::Char('i'),
         K::J => Key::Char('j'),
-        K::K => Key::Char('k'),
-        K::L => Key::Char('l'),
         K::M => Key::Char('m'),
-        K::N => Key::Char('n'),
-        K::Q => Key::Char('q'),
         K::R => Key::Char('r'),
-        K::X => Key::Char('x'),
-        K::Y => Key::Char('y'),
+        K::S => Key::Char('s'),
+        K::W => Key::Char('w'),
         _ => return None,
     })
 }
+
+/// Window coordinates to canvas pixels. The picture is centred, with bars if the shape is wrong.
+fn to_canvas((mx, my): (f32, f32), (ww, wh): (usize, usize)) -> Option<(i32, i32)> {
+    let (ww, wh, w, h) = (ww as f32, wh as f32, canvas::W as f32, canvas::H as f32);
+    let scale = (ww / w).min(wh / h);
+    let x = ((mx - (ww - w * scale) / 2.0) / scale).floor();
+    let y = ((my - (wh - h * scale) / 2.0) / scale).floor();
+    ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x as i32, y as i32))
+}
+
+/// Animation frames between the steps of a clicked walk.
+const STRIDE: u32 = 4;
 
 fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
     let options = WindowOptions {
@@ -154,6 +158,7 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
     window.set_target_fps(60);
     let mut view = View::new(&app)?;
     let mut next = Instant::now();
+    let mut mouse = (None, false, false);
     while !app.done {
         if !window.is_open() {
             // Closing the window is a perfectly good way to leave.
@@ -163,18 +168,50 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
         let now = Instant::now();
         if now >= next {
             app.tick();
+            if app.frame.is_multiple_of(STRIDE) {
+                app.stride();
+            }
             view.tick(&app);
             next = now + FRAME;
         }
+        let fresh: Vec<Key> =
+            window.get_keys_pressed(KeyRepeat::No).into_iter().filter_map(translate).collect();
         for key in window.get_keys_pressed(KeyRepeat::Yes).into_iter().filter_map(translate) {
-            // Only walking repeats while held: nobody should attack or choose twice by accident.
-            let walking = matches!(key, Key::Up | Key::Down | Key::Left | Key::Right);
-            if walking
-                || window.get_keys_pressed(KeyRepeat::No).into_iter().filter_map(translate).any(|k| k == key)
-            {
+            // Only walking repeats while held, and not into a conversation: nobody should attack,
+            // choose or hear a story twice by accident.
+            let walking = key.direction().is_some() && app.speech.is_none();
+            if walking || fresh.contains(&key) {
                 app.key(key);
             }
         }
+        // The left button acts when pressed. Holding it does nothing more.
+        let at = window.get_unscaled_mouse_pos(MouseMode::Discard);
+        let at = at.and_then(|p| to_canvas(p, window.get_size()));
+        let (left, right) =
+            (window.get_mouse_down(MouseButton::Left), window.get_mouse_down(MouseButton::Right));
+        let under = at.and_then(|p| view.at(p));
+        if at != mouse.0 {
+            app.point_at(under);
+        }
+        if left
+            && !mouse.1
+            && let Some(what) = under
+        {
+            app.click(what);
+        }
+        if right && !mouse.2 {
+            app.back();
+        }
+        mouse = (at, left, right);
+        if let Some((_, turn)) = window.get_scroll_wheel()
+            && matches!(app.screen, Screen::Memory { .. })
+        {
+            app.key(if turn > 0.0 { Key::PageUp } else { Key::PageDown });
+        }
+        window.set_cursor_style(match under {
+            Some(Click::Tile(_)) => CursorStyle::Crosshair,
+            _ => CursorStyle::Arrow,
+        });
         if let Some(audio) = &audio {
             audio.update(app.track(), app.leaks(), app.volume());
             if let Some(effect) = app.sound.take() {
@@ -185,4 +222,20 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
         window.update_with_buffer(&view.canvas.px, w, h)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_canvas;
+
+    #[test]
+    fn the_mouse_lands_on_the_right_pixel_in_any_window() {
+        assert_eq!(to_canvas((0.0, 0.0), (1280, 720)), Some((0, 0)));
+        assert_eq!(to_canvas((1279.0, 719.0), (1280, 720)), Some((639, 359)));
+        // Bars left and right, then above and below.
+        assert_eq!(to_canvas((99.0, 10.0), (1480, 720)), None);
+        assert_eq!(to_canvas((100.0, 10.0), (1480, 720)), Some((0, 5)));
+        assert_eq!(to_canvas((640.0, 410.0), (1280, 820)), Some((320, 180)));
+        assert_eq!(to_canvas((640.0, 40.0), (1280, 820)), None);
+    }
 }

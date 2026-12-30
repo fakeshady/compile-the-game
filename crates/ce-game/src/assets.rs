@@ -17,6 +17,7 @@ pub fn content() -> anyhow::Result<Arc<Content>> {
         include_str!("../assets/content/actors.ron"),
         include_str!("../assets/content/items.ron"),
         include_str!("../assets/content/zones.ron"),
+        include_str!("../assets/content/quests.ron"),
         MAPS,
     );
     loaded.map(Arc::new).map_err(|bad| anyhow::anyhow!("broken content:\n{}", bad.join("\n")))

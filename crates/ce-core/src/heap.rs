@@ -5,6 +5,8 @@ pub const HEAP_SIZE: usize = 0x1000;
 pub const ACTORS: Region = Region { base: 0x0100, stride: 0x20, count: 48 };
 pub const BLOCKS: Region = Region { base: 0x0700, stride: 0x10, count: 48 };
 pub const ITEMS: Region = Region { base: 0x0A00, stride: 0x10, count: 64 };
+/// Quest progress, one word each.
+pub const FLAGS: Region = Region { base: 0x0E00, stride: 0x02, count: 128 };
 pub const ROM_BASE: u16 = 0x0F00;
 
 pub const CANARY: u16 = 0xBEEF;

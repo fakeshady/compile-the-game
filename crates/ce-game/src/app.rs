@@ -1,8 +1,8 @@
-//! Key presses in, intents out. Shared by the real game and headless mode.
+//! Keys and clicks in, intents out. Shared by the real game and headless mode.
 
 use std::sync::Arc;
 
-use ce_core::content::Content;
+use ce_core::content::{Content, ItemDef};
 use ce_core::heap::{Addr, Slot};
 use ce_core::leak::Pos;
 use ce_core::world::{Dir, Ending, GameEvent, Intent, MenuKind, Mode, World, slot_name};
@@ -25,13 +25,52 @@ pub enum Key {
     Char(char),
 }
 
+impl Key {
+    /// WASD and the arrows are the same thing everywhere.
+    pub fn direction(self) -> Option<Dir> {
+        Some(match self {
+            Key::Up | Key::Char('w') => Dir::Up,
+            Key::Down | Key::Char('s') => Dir::Down,
+            Key::Left | Key::Char('a') => Dir::Left,
+            Key::Right | Key::Char('d') => Dir::Right,
+            _ => return None,
+        })
+    }
+
+    fn confirms(self) -> bool {
+        matches!(self, Key::Enter | Key::Char('e' | ' '))
+    }
+}
+
+/// Something on screen that the mouse can be over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    /// The same as pressing a key.
+    Key(Key),
+    /// The nth of `App::choices`.
+    Pick(usize),
+    Tile(Pos),
+    /// An address in the memory viewer.
+    Cell(u16),
+}
+
+/// Where a click is sending the hero. People move, so they are followed.
+#[derive(Clone, Copy, Debug)]
+enum Goal {
+    Tile(Pos),
+    Who(Addr),
+}
+
+pub const VERBS: [&str; 7] = ["ATTACK", "DEFEND", "ITEM", "FLEE", "PEEK", "PIN", "SWAP"];
+
 pub enum Screen {
     Title,
     Play,
     Memory { cursor: u16 },
     Bag { dropping: bool },
+    Quests,
     Help,
-    Quit,
+    Pause,
 }
 
 /// PIN and SWAP need a slot before they become an intent.
@@ -74,6 +113,10 @@ pub struct App {
     pub sound: Option<Effect>,
     /// Whoever signed the will in an earlier game.
     pub predecessor: Option<String>,
+    /// Which of `choices` is highlighted.
+    pub focus: Option<usize>,
+    pub hover: Option<Click>,
+    walk: Option<Goal>,
 }
 
 const FLASH_FRAMES: u8 = 24; // about 800 ms at 33 ms a frame
@@ -107,6 +150,9 @@ impl App {
             calm: false,
             sound: None,
             predecessor: None,
+            focus: Some(0),
+            hover: None,
+            walk: None,
         }
     }
 
@@ -171,6 +217,7 @@ impl App {
         self.fresh = self.log.len();
         self.changed = None;
         (self.beam, self.speech, self.foe_hurt, self.hero_hurt) = (None, None, None, None);
+        let was_dead = matches!(&self.world.mode, Mode::Menu(m) if m.kind == MenuKind::Probate);
         let before = (self.world.zone, self.world.heir, self.world.mode.is_over());
         let health = |w: &World| w.estate.effective(w.hero, Slot::Hp);
         let (hp, version, goose) =
@@ -184,6 +231,7 @@ impl App {
                 GameEvent::Leaked(..) => Some(Effect::Leak),
                 GameEvent::Hit { hero: true, .. } => Some(Effect::Hurt),
                 GameEvent::Hit { .. } => Some(Effect::Hit),
+                GameEvent::Alert(s) if s.starts_with("QUEST DONE") => Some(Effect::LevelUp),
                 GameEvent::Say(_) | GameEvent::Alert(_) => None,
             });
             match event {
@@ -208,7 +256,7 @@ impl App {
         }
         let dead = self.world.mode == Mode::Escheat
             || matches!(&self.world.mode, Mode::Menu(m) if m.kind == MenuKind::Probate);
-        if dead {
+        if dead && !was_dead {
             sound = Some(Effect::Death);
         } else if self.world.version > version {
             sound = Some(Effect::LevelUp);
@@ -233,7 +281,7 @@ impl App {
         match &self.world.mode {
             Mode::Combat(f) if self.world.def(f.foes[0]).is_some_and(|d| d.boss) => 8,
             Mode::Combat(_) => 7,
-            Mode::Menu(m) if m.kind == MenuKind::Probate => 9,
+            Mode::Menu(m) if matches!(m.kind, MenuKind::Probate | MenuKind::Keepsake(..)) => 9,
             Mode::Escheat => 9,
             Mode::Ended(..) => 10,
             _ => 1 + self.world.zone,
@@ -248,19 +296,127 @@ impl App {
     }
 
     pub fn key(&mut self, key: Key) {
+        self.walk = None;
+        let before = self.place();
         match key {
-            Key::Char('m') => self.muted = !self.muted,
-            Key::Char('-') => self.volume = self.volume.saturating_sub(1),
-            Key::Char('+') => (self.volume, self.muted) = ((self.volume + 1).min(10), false),
-            Key::Char('r') => {
-                self.calm = !self.calm;
-                let state = if self.calm { "on" } else { "off" };
-                return self.remark(format!("Reduced flashing: {state}"));
-            }
-            _ => return self.game_key(key),
+            Key::Char('m') => self.mute(),
+            Key::Char('-') => self.louder(false),
+            Key::Char('+') => self.louder(true),
+            Key::Char('r') => self.reduce_flashing(),
+            _ => self.game_key(key),
         }
-        let level = if self.muted { "muted".into() } else { format!("{}/10", self.volume) };
-        self.remark(format!("Music: {level}"));
+        self.settle(&before);
+    }
+
+    /// The mouse, once the screen has worked out what is under it.
+    pub fn click(&mut self, what: Click) {
+        self.walk = None;
+        let before = self.place();
+        match what {
+            Click::Key(key) => return self.key(key),
+            Click::Pick(n) => self.pick(n),
+            Click::Cell(at) => match self.screen {
+                Screen::Memory { cursor } if cursor == at => self.memory_key(Key::Enter, cursor),
+                _ => self.screen = Screen::Memory { cursor: at },
+            },
+            Click::Tile(at) if at == self.world.pos => self.act(Intent::Wait),
+            Click::Tile(at) => {
+                let w = &self.world;
+                self.walk = match w.entities.iter().find(|e| e.zone == w.zone && e.pos == at) {
+                    Some(e) => Some(Goal::Who(e.addr)),
+                    None if w.content.walkable(w.zone, at) || w.content.terrain(w.zone, at) == '~' => {
+                        Some(Goal::Tile(at))
+                    }
+                    None => None,
+                };
+                self.stride();
+            }
+        }
+        self.settle(&before);
+    }
+
+    /// The right button: back out of whatever this is.
+    pub fn back(&mut self) {
+        let exploring = matches!(self.screen, Screen::Play) && self.world.mode == Mode::Explore;
+        if self.walk.take().is_none()
+            && !exploring
+            && !matches!(self.screen, Screen::Title)
+            && !self.world.mode.is_over()
+        {
+            self.key(Key::Esc);
+        }
+    }
+
+    /// The mouse moved onto something. Resting it there does nothing, so the keys keep working.
+    pub fn point_at(&mut self, what: Option<Click>) {
+        if let Some(Click::Pick(n)) = what {
+            self.focus = Some(n);
+        }
+        self.hover = what;
+    }
+
+    pub fn is_walking(&self) -> bool {
+        self.walk.is_some()
+    }
+
+    /// One step of a walk started by a click. Stops as soon as anything happens.
+    pub fn stride(&mut self) {
+        let Some(goal) = self.walk else { return };
+        self.walk = None;
+        let w = &self.world;
+        if w.mode != Mode::Explore || !matches!(self.screen, Screen::Play) {
+            return;
+        }
+        let (from, zone) = (w.pos, w.zone);
+        let to = match goal {
+            Goal::Tile(at) => at,
+            Goal::Who(who) => match w.entity(who).filter(|e| e.zone == zone) {
+                Some(e) if e.pos.0.abs_diff(from.0) + e.pos.1.abs_diff(from.1) == 1 => {
+                    let at = e.pos;
+                    return self.act(Intent::InteractAt(at));
+                }
+                Some(e) => e.pos,
+                None => return,
+            },
+        };
+        let dir = match w.route(to).map(|(x, y)| (x - from.0, y - from.1)) {
+            Some((0, -1)) => Dir::Up,
+            Some((0, 1)) => Dir::Down,
+            Some((-1, 0)) => Dir::Left,
+            Some(_) => Dir::Right,
+            None => return self.remark("There is no clear way there.".into()),
+        };
+        self.act(Intent::Move(dir));
+        let w = &self.world;
+        let quiet = self.log.len() == self.fresh && w.zone == zone && w.pos != from;
+        if quiet && w.pos != to {
+            self.walk = Some(goal);
+        }
+    }
+
+    // --- settings ------------------------------------------------------------
+
+    fn mute(&mut self) {
+        self.muted = !self.muted;
+        self.remark(format!("Music: {}", self.volume_text()));
+    }
+
+    fn louder(&mut self, up: bool) {
+        if up {
+            (self.volume, self.muted) = ((self.volume + 1).min(10), false);
+        } else {
+            self.volume = self.volume.saturating_sub(1);
+        }
+        self.remark(format!("Music: {}", self.volume_text()));
+    }
+
+    fn reduce_flashing(&mut self) {
+        self.calm = !self.calm;
+        self.remark(format!("Reduced flashing: {}", if self.calm { "on" } else { "off" }));
+    }
+
+    fn volume_text(&self) -> String {
+        if self.muted { "muted".into() } else { format!("{}/10", self.volume) }
     }
 
     fn remark(&mut self, text: String) {
@@ -270,39 +426,198 @@ impl App {
         self.notice = text;
     }
 
-    fn game_key(&mut self, key: Key) {
+    // --- choosing from lists -------------------------------------------------
+
+    /// Identifies the list on screen, so the highlight starts afresh on a new one.
+    fn place(&self) -> String {
+        let screen = std::mem::discriminant(&self.screen);
+        let title = if let Mode::Menu(m) = &self.world.mode { &m.title } else { "" };
+        let mode = std::mem::discriminant(&self.world.mode);
+        format!("{screen:?} {mode:?} {title} {:?} {}", self.choosing.map(|v| v as u8), self.world.heir)
+    }
+
+    fn settle(&mut self, before: &str) {
+        if self.place() != before {
+            // Big decisions start with nothing highlighted, so hammering Enter cannot make them.
+            let weighty = match &self.world.mode {
+                Mode::Menu(m) => !matches!(m.kind, MenuKind::Shop | MenuKind::Notary(_)),
+                mode => mode.is_over(),
+            };
+            let playing = matches!(self.screen, Screen::Play);
+            self.focus = if playing && weighty { None } else { Some(0) };
+        }
+    }
+
+    /// Everything that can be picked right now, by keyboard or mouse, in order.
+    pub fn choices(&self) -> Vec<String> {
+        let own = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         match self.screen {
-            Screen::Title => match key {
-                Key::Char('q') | Key::Esc => self.done = true,
-                Key::Char('c') | Key::Enter if self.can_continue => self.resume(),
-                Key::Char('n') => self.screen = Screen::Play,
-                _ if self.can_continue => {}
-                _ => self.screen = Screen::Play,
+            Screen::Title if self.can_continue => {
+                own(&["Continue the inheritance", "New game (replaces the saved one)", "Decline it"])
+            }
+            Screen::Title => own(&["Accept the inheritance", "Decline it"]),
+            Screen::Pause => vec![
+                "Back to the estate".into(),
+                "How to play".into(),
+                format!("Music down  (now {})", self.volume_text()),
+                "Music up".into(),
+                (if self.muted { "Unmute" } else { "Mute" }).into(),
+                format!("Reduced flashing: {}", if self.calm { "on" } else { "off" }),
+                "Save and leave".into(),
+            ],
+            Screen::Bag { dropping } => {
+                let w = &self.world;
+                let mut list: Vec<String> = (w.bag().into_iter())
+                    .map(|(_, item, def)| {
+                        let def = &w.content.items[def];
+                        let note = match def {
+                            ItemDef::Food { heal, .. } => format!("+{heal} HP x{}", w.charges(item)),
+                            ItemDef::Relic { .. } => "relic".into(),
+                        };
+                        format!("{:<22} {note}", def.name())
+                    })
+                    .collect();
+                list.push(
+                    (if dropping { "(use something instead)" } else { "(drop something instead)" }).into(),
+                );
+                list.push("(close the bag)".into());
+                list
+            }
+            Screen::Help | Screen::Quests | Screen::Memory { .. } => Vec::new(),
+            Screen::Play => match &self.world.mode {
+                Mode::Explore => Vec::new(),
+                Mode::Combat(_) if self.choosing.is_some() => {
+                    Slot::ALL.map(|s| slot_name(s).to_owned()).to_vec()
+                }
+                Mode::Combat(_) => own(&VERBS),
+                Mode::Menu(menu) => {
+                    let mut list = menu.options.clone();
+                    if matches!(menu.kind, MenuKind::Shop | MenuKind::Notary(_)) {
+                        list.push("(leave)".into());
+                    }
+                    list
+                }
+                Mode::Escheat | Mode::Ended(..) => own(&["Close the estate"]),
             },
-            Screen::Quit => match key {
-                Key::Char('y') => {
+        }
+    }
+
+    fn pick(&mut self, n: usize) {
+        if n >= self.choices().len() {
+            return;
+        }
+        self.focus = Some(n);
+        match self.screen {
+            Screen::Title => match (self.can_continue, n) {
+                (true, 0) => self.resume(),
+                (true, 1) | (false, 0) => self.screen = Screen::Play,
+                _ => self.done = true,
+            },
+            Screen::Pause => match n {
+                0 => self.screen = Screen::Play,
+                1 => self.screen = Screen::Help,
+                2 => self.louder(false),
+                3 => self.louder(true),
+                4 => self.mute(),
+                5 => self.reduce_flashing(),
+                _ => {
                     self.autosave();
                     self.done = true;
                 }
-                _ => self.screen = Screen::Play,
             },
+            Screen::Bag { dropping } => {
+                let bag = self.world.bag();
+                match bag.get(n) {
+                    Some(&(pocket, ..)) => {
+                        self.screen = Screen::Play;
+                        self.act(if dropping { Intent::DropItem(pocket) } else { Intent::UseItem(pocket) });
+                    }
+                    None if n == bag.len() => self.screen = Screen::Bag { dropping: !dropping },
+                    None => self.screen = Screen::Play,
+                }
+            }
+            Screen::Help | Screen::Quests | Screen::Memory { .. } => {}
+            Screen::Play => match &self.world.mode {
+                Mode::Explore => {}
+                Mode::Combat(_) => match (self.choosing.take(), n) {
+                    (Some(Verb::Pin), _) => self.act(Intent::Pin(Slot::ALL[n])),
+                    (Some(Verb::Swap), _) => self.act(Intent::Swap(Slot::ALL[n])),
+                    (None, 0) => self.act(Intent::Attack),
+                    (None, 1) => self.act(Intent::Defend),
+                    (None, 2) => self.screen = Screen::Bag { dropping: false },
+                    (None, 3) => self.act(Intent::Flee),
+                    (None, 4) => self.act(Intent::Peek),
+                    (None, 5) => self.choosing = Some(Verb::Pin),
+                    (None, _) => self.choosing = Some(Verb::Swap),
+                },
+                Mode::Menu(menu) if n == menu.options.len() => self.act(Intent::Cancel),
+                Mode::Menu(_) => self.act(Intent::Choose(n)),
+                Mode::Escheat | Mode::Ended(..) => self.done = true,
+            },
+        }
+    }
+
+    // --- keys ----------------------------------------------------------------
+
+    fn game_key(&mut self, key: Key) {
+        match self.screen {
             Screen::Help => self.screen = Screen::Play,
             Screen::Memory { cursor } => self.memory_key(key, cursor),
-            Screen::Bag { dropping } => self.bag_key(key, dropping),
-            Screen::Play => self.play_key(key),
+            Screen::Quests => {
+                if key.confirms() || matches!(key, Key::Esc | Key::Char('j')) {
+                    self.screen = Screen::Play;
+                }
+            }
+            Screen::Play if self.world.mode == Mode::Explore => self.explore_key(key),
+            _ => self.list_key(key),
+        }
+    }
+
+    /// Move the highlight, confirm it, or press an item's number.
+    fn list_key(&mut self, key: Key) {
+        let count = self.choices().len();
+        if let Some(dir) = key.direction() {
+            let back = matches!(dir, Dir::Up | Dir::Left);
+            self.focus = Some(match self.focus {
+                None => 0,
+                Some(n) if back => (n + count - 1) % count,
+                Some(n) => (n + 1) % count,
+            });
+            return;
+        }
+        match key {
+            _ if key.confirms() => {
+                if let Some(n) = self.focus {
+                    self.pick(n);
+                }
+            }
+            Key::Char(c @ '1'..='9') => self.pick(c as usize - '1' as usize),
+            Key::Esc => match self.screen {
+                Screen::Title => self.done = true,
+                Screen::Play if self.choosing.take().is_some() => {}
+                Screen::Play => match self.world.mode {
+                    Mode::Menu(_) => self.act(Intent::Cancel),
+                    Mode::Escheat | Mode::Ended(..) => self.done = true,
+                    _ => self.screen = Screen::Pause,
+                },
+                _ => self.screen = Screen::Play,
+            },
+            Key::Char('i') if matches!(self.screen, Screen::Bag { .. }) => self.screen = Screen::Play,
+            _ if matches!(self.screen, Screen::Play) && !self.world.mode.is_over() => self.look_key(key),
+            _ => {}
         }
     }
 
     fn memory_key(&mut self, key: Key, cursor: u16) {
-        let next = match key {
-            Key::Tab | Key::Esc => return self.screen = Screen::Play,
-            Key::Up | Key::Char('k') => cursor.wrapping_sub(0x10),
-            Key::Down | Key::Char('j') => cursor.wrapping_add(0x10),
-            Key::Left | Key::Char('h') => cursor.wrapping_sub(2),
-            Key::Right | Key::Char('l') => cursor.wrapping_add(2),
-            Key::PageUp => cursor.wrapping_sub(0x100),
-            Key::PageDown => cursor.wrapping_add(0x100),
-            Key::Enter => match self.world.estate.heap.read(Addr(cursor)) {
+        let next = match (key.direction(), key) {
+            (Some(Dir::Up), _) => cursor.wrapping_sub(0x10),
+            (Some(Dir::Down), _) => cursor.wrapping_add(0x10),
+            (Some(Dir::Left), _) => cursor.wrapping_sub(2),
+            (Some(Dir::Right), _) => cursor.wrapping_add(2),
+            (_, Key::Tab | Key::Esc) => return self.screen = Screen::Play,
+            (_, Key::PageUp) => cursor.wrapping_sub(0x100),
+            (_, Key::PageDown) => cursor.wrapping_add(0x100),
+            _ if key.confirms() => match self.world.estate.heap.read(Addr(cursor)) {
                 Ok(to) if (2..0x1000).contains(&to) => to & !1,
                 _ => cursor,
             },
@@ -311,94 +626,65 @@ impl App {
         self.screen = Screen::Memory { cursor: next & 0x0FFE };
     }
 
-    fn bag_key(&mut self, key: Key, dropping: bool) {
-        match key {
-            Key::Char('x') => self.screen = Screen::Bag { dropping: !dropping },
-            Key::Char(c @ '1'..='8') => {
-                let pocket = c as u16 - '1' as u16;
-                self.screen = Screen::Play;
-                self.act(if dropping { Intent::DropItem(pocket) } else { Intent::UseItem(pocket) });
-            }
-            _ => self.screen = Screen::Play,
-        }
-    }
-
-    fn play_key(&mut self, key: Key) {
-        if let Some(verb) = self.choosing.take() {
-            if let Key::Char(c @ '1'..='6') = key {
-                let slot = Slot::ALL[c as usize - '1' as usize];
-                self.act(match verb {
-                    Verb::Pin => Intent::Pin(slot),
-                    Verb::Swap => Intent::Swap(slot),
-                });
-            }
-            return;
-        }
+    /// Screens that can be opened from anywhere in the game.
+    fn look_key(&mut self, key: Key) {
         match key {
             Key::Tab => {
                 let cell = self.world.estate.heap.ptr(self.world.hero, Slot::Atk).map_or(0x0700, |a| a.0);
                 self.screen = Screen::Memory { cursor: cell };
-                return;
             }
-            Key::Help | Key::Char('?') => return self.screen = Screen::Help,
+            Key::Help | Key::Char('?') => self.screen = Screen::Help,
+            Key::Char('j') => self.screen = Screen::Quests,
+            Key::Char('i') if matches!(self.world.mode, Mode::Combat(_)) => {
+                self.choosing = None;
+                self.screen = Screen::Bag { dropping: false };
+            }
             _ => {}
         }
-        let intent = match self.world.mode {
-            Mode::Explore => match key {
-                Key::Up | Key::Char('k') => Intent::Move(Dir::Up),
-                Key::Down | Key::Char('j') => Intent::Move(Dir::Down),
-                Key::Left | Key::Char('h') => Intent::Move(Dir::Left),
-                Key::Right | Key::Char('l') => Intent::Move(Dir::Right),
-                Key::Char('e') | Key::Enter => Intent::Interact,
-                Key::Char('.') | Key::Char(' ') => Intent::Wait,
-                Key::Char('i') => {
-                    self.act(Intent::OpenBag);
-                    return self.screen = Screen::Bag { dropping: false };
-                }
-                Key::Esc => return self.screen = Screen::Quit,
-                _ => return,
-            },
-            Mode::Combat(_) => match key {
-                Key::Char('a') => Intent::Attack,
-                Key::Char('d') => Intent::Defend,
-                Key::Char('f') => Intent::Flee,
-                Key::Char('1') => Intent::Peek,
-                Key::Char('2') => return self.choosing = Some(Verb::Pin),
-                Key::Char('3') => return self.choosing = Some(Verb::Swap),
-                Key::Char('i') => return self.screen = Screen::Bag { dropping: false },
-                Key::Esc => return self.screen = Screen::Quit,
-                _ => return,
-            },
-            Mode::Menu(_) => match key {
-                Key::Char(c @ '1'..='9') => Intent::Choose(c as usize - '1' as usize),
-                Key::Esc => Intent::Cancel,
-                _ => return,
-            },
-            Mode::Escheat | Mode::Ended(..) => return self.done = matches!(key, Key::Char('q') | Key::Esc),
-        };
-        self.act(intent);
+    }
+
+    fn explore_key(&mut self, key: Key) {
+        if let Some(dir) = key.direction() {
+            return self.act(Intent::Move(dir));
+        }
+        match key {
+            Key::Char('e') | Key::Enter => self.act(Intent::Interact),
+            Key::Char('.' | ' ') => self.act(Intent::Wait),
+            Key::Char('i') => {
+                self.act(Intent::OpenBag);
+                self.screen = Screen::Bag { dropping: false };
+            }
+            Key::Esc => self.screen = Screen::Pause,
+            _ => self.look_key(key),
+        }
     }
 
     pub fn leaks(&self) -> u8 {
         self.world.estate.leak_count(self.world.hero)
     }
 
-    pub fn prompt(&self) -> String {
-        match self.choosing {
-            Some(verb) => {
-                let slots: Vec<String> =
-                    (1..).zip(Slot::ALL).map(|(n, s)| format!("{n} {}", slot_name(s))).collect();
-                let verb = if verb == Verb::Pin { "PIN" } else { "SWAP" };
-                format!(" {verb} which?  {}   other: back", slots.join("  "))
-            }
-            None => match self.world.mode {
-                Mode::Explore => {
-                    " arrows move  e talk  . wait  i bag  Tab memory  F1 help  -+ volume  Esc quit".into()
-                }
-                Mode::Combat(_) => " choose an action   Tab memory  F1 help".into(),
-                Mode::Menu(_) => " press a number   Esc leave (where leaving is permitted)".into(),
-                Mode::Escheat | Mode::Ended(..) => " q quit".into(),
-            },
+    /// The row along the bottom: a reminder, then things to press or click.
+    pub fn buttons(&self) -> (&'static str, Vec<(&'static str, Key)>) {
+        let look = [("Tab memory", Key::Tab), ("J quests", Key::Char('j')), ("F1 help", Key::Help)];
+        let with = |first: &[(&'static str, Key)]| {
+            let mut all = first.to_vec();
+            all.extend(look);
+            all.push(("Esc menu", Key::Esc));
+            all
+        };
+        match &self.world.mode {
+            _ if !matches!(self.screen, Screen::Play) => ("WASD or mouse to choose, E to confirm", vec![]),
+            Mode::Combat(_) if self.choosing.is_some() => ("Which stat?", vec![("Esc back", Key::Esc)]),
+            Mode::Combat(_) => ("WASD + E, or click", with(&[])),
+            Mode::Explore => (
+                "WASD or click",
+                with(&[
+                    ("E talk", Key::Char('e')),
+                    ("Space wait", Key::Char(' ')),
+                    ("I bag", Key::Char('i')),
+                ]),
+            ),
+            _ => ("WASD or mouse to choose, E to confirm", vec![]),
         }
     }
 }

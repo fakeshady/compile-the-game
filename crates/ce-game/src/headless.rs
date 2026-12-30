@@ -5,14 +5,68 @@ use anyhow::{Context, bail};
 use crate::app::{App, Key, Screen};
 use crate::scene::View;
 
-/// "right*12 e tab" -> keys. Single characters stand for themselves.
-pub fn parse_keys(text: &str) -> anyhow::Result<Vec<Key>> {
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Key(Key),
+    /// Left button, in canvas pixels.
+    Click(i32, i32),
+    Hover(i32, i32),
+    /// Right button.
+    Back,
+}
+
+/// Feeds input to the game the way the window does. A walk started by a click is finished first.
+pub fn play(app: &mut App, inputs: &[Input]) -> anyhow::Result<()> {
+    let mut view = View::new(app)?;
+    for &input in inputs {
+        match input {
+            Input::Key(key) => app.key(key),
+            Input::Back => app.back(),
+            Input::Click(x, y) | Input::Hover(x, y) => {
+                for _ in 0..60 {
+                    view.tick(app); // let the camera catch up
+                }
+                view.draw(app);
+                let what = view.at((x, y));
+                app.point_at(what);
+                if let (Input::Click(..), Some(what)) = (input, what) {
+                    app.click(what);
+                }
+                while app.is_walking() {
+                    app.stride();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// "right*12 e tab click:300,120 back" -> input. Single characters stand for themselves.
+pub fn parse_keys(text: &str) -> anyhow::Result<Vec<Input>> {
     let mut keys = Vec::new();
     for token in text.split_whitespace() {
         let (name, count) = match token.split_once('*') {
             Some((name, n)) => (name, n.parse().with_context(|| format!("bad repeat in {token}"))?),
             None => (token, 1),
         };
+        let point = |at: &str| -> anyhow::Result<(i32, i32)> {
+            let (x, y) = at.split_once(',').with_context(|| format!("bad position in {token}"))?;
+            Ok((x.parse()?, y.parse()?))
+        };
+        if let Some(at) = name.strip_prefix("click:") {
+            let (x, y) = point(at)?;
+            keys.extend(std::iter::repeat_n(Input::Click(x, y), count));
+            continue;
+        }
+        if let Some(at) = name.strip_prefix("hover:") {
+            let (x, y) = point(at)?;
+            keys.push(Input::Hover(x, y));
+            continue;
+        }
+        if name == "back" {
+            keys.push(Input::Back);
+            continue;
+        }
         let key = match name {
             "up" => Key::Up,
             "down" => Key::Down,
@@ -28,7 +82,7 @@ pub fn parse_keys(text: &str) -> anyhow::Result<Vec<Key>> {
             _ if name.chars().count() == 1 => Key::Char(name.chars().next().expect("one char")),
             _ => bail!("unknown key {name}"),
         };
-        keys.extend(std::iter::repeat_n(key, count));
+        keys.extend(std::iter::repeat_n(Input::Key(key), count));
     }
     Ok(keys)
 }
@@ -76,11 +130,9 @@ mod tests {
     use super::*;
     use crate::assets;
 
-    fn play(keys: &str) -> App {
+    fn played(keys: &str) -> App {
         let mut app = App::new(assets::content().unwrap(), 1);
-        for key in parse_keys(keys).unwrap() {
-            app.key(key);
-        }
+        super::play(&mut app, &parse_keys(keys).unwrap()).unwrap();
         app
     }
 
@@ -89,7 +141,7 @@ mod tests {
 
     #[test]
     fn the_goose_route_by_keyboard() {
-        let app = play(&format!("{TO_GOOSE} {GOOSE_TO_RING}"));
+        let app = played(&format!("{TO_GOOSE} {GOOSE_TO_RING}"));
         let log = app.log.join("\n");
         assert!(log.contains("your ATK was exchanged with GOOSE's. 6 -> 18"), "{log}");
         assert!(app.beam.is_some() && app.flash > 0 && app.leaks() == 1);
@@ -107,16 +159,18 @@ mod tests {
             "space esc".into(),
             "space tab".into(),
             "space tab pgdn*8".into(),
+            "space j".into(),
+            "space hover:200,120".into(),
             "space tab pgup*7".into(),
             TO_GOOSE.into(),
             ring.clone(),
+            format!("{ring} .*70 5"),
             format!("{ring} .*70 1"),
-            format!("{ring} .*70 a"),
-            "space down*2 right*30 up*4 right*3 .*70 d*60".into(),
+            "space down*2 right*30 up*4 right*3 .*70 2*30".into(),
         ];
         let mut pictures = Vec::new();
         for keys in &screens {
-            let draw = || picture(&mut play(keys), 3).unwrap().canvas.px;
+            let draw = || picture(&mut played(keys), 3).unwrap().canvas.px;
             let px = draw();
             assert_eq!(px, draw(), "{keys}: not repeatable");
             let colours: std::collections::BTreeSet<_> = px.iter().collect();
@@ -124,5 +178,59 @@ mod tests {
             assert!(!pictures.contains(&px), "{keys}: same as an earlier screen");
             pictures.push(px);
         }
+    }
+
+    #[test]
+    fn wasd_and_arrows_are_the_same() {
+        let arrows = played(&format!("{TO_GOOSE} {GOOSE_TO_RING}"));
+        let letters = format!("{TO_GOOSE} {GOOSE_TO_RING}")
+            .replace("up", "w")
+            .replace("down", "s")
+            .replace("left", "a")
+            .replace("right", "d");
+        assert_eq!(arrows.world.state_hash(), played(&letters).world.state_hash());
+    }
+
+    /// The whole opening without touching the keyboard.
+    #[test]
+    fn the_mouse_is_enough() {
+        let mut app = played("click:120,170");
+        assert!(matches!(app.screen, Screen::Play), "the title can be clicked");
+        // Whatever is standing on a tile, wherever the camera is.
+        let click_on = |app: &mut App, at: (i16, i16)| {
+            let mut view = View::new(app).unwrap();
+            for _ in 0..60 {
+                view.tick(app);
+            }
+            view.draw(app);
+            let spot = (0..440)
+                .flat_map(|x| (0..240).map(move |y| (x, y)))
+                .find(|&p| view.at(p) == Some(crate::app::Click::Tile(at)));
+            let (x, y) = spot.expect("on screen");
+            super::play(app, &[Input::Click(x, y)]).unwrap();
+        };
+        click_on(&mut app, (20, 7));
+        assert_eq!(app.world.pos, (20, 7));
+        let goose = |app: &App| {
+            let def = app.world.content.actor("goose").unwrap();
+            app.world.entities.iter().find(|e| e.def == def).unwrap().clone()
+        };
+        let at = goose(&app).pos;
+        click_on(&mut app, at);
+        assert!(goose(&app).tracking, "clicking the goose talks to it: {}", app.log.join("\n"));
+        assert!(app.speech.is_some());
+        super::play(&mut app, &parse_keys("j back i back").unwrap()).unwrap();
+        assert!(matches!(app.screen, Screen::Play), "the right button backs out");
+    }
+
+    #[test]
+    fn hammering_enter_cannot_choose_an_inheritance() {
+        let mut app = played("space");
+        let hero = app.world.hero;
+        app.world.estate.heap.set_stat(hero, ce_core::heap::Slot::Hp, 0).unwrap();
+        super::play(&mut app, &parse_keys("space enter*5 e*5").unwrap()).unwrap();
+        assert_eq!(app.world.heir, 1);
+        super::play(&mut app, &parse_keys("s s enter").unwrap()).unwrap();
+        assert_eq!(app.world.heir, 2);
     }
 }

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use ce_core::content::{Content, ItemDef};
 use ce_core::heap::{Addr, Slot};
+use ce_core::quest::{Goal, Status};
 use ce_core::world::{Dir, Ending, GameEvent, Intent, MenuKind, Mode, World};
 
 fn content() -> Arc<Content> {
@@ -19,6 +20,7 @@ fn content() -> Arc<Content> {
         include_str!("../../ce-game/assets/content/actors.ron"),
         include_str!("../../ce-game/assets/content/items.ron"),
         include_str!("../../ce-game/assets/content/zones.ron"),
+        include_str!("../../ce-game/assets/content/quests.ron"),
         &maps,
     );
     Arc::new(loaded.unwrap_or_else(|bad| panic!("content problems:\n{}", bad.join("\n"))))
@@ -638,4 +640,120 @@ fn small_enemies_do_what_they_say() {
     set(&mut w, foe, Slot::Hp, 17);
     w.step(Intent::Defend);
     assert_eq!(w.estate.leak_count(w.hero), 1);
+}
+
+/// Stands the hero next to someone and talks to them `times` times.
+fn chat(w: &mut World, id: &str, times: usize) -> Vec<GameEvent> {
+    let who = addr(w, id);
+    let mut events = Vec::new();
+    for _ in 0..times {
+        let e = w.entities.iter_mut().find(|e| e.addr == who).unwrap();
+        (e.zone, e.pos) = (w.zone, (w.pos.0 + 1, w.pos.1));
+        let at = e.pos;
+        events = w.step(Intent::InteractAt(at));
+        if matches!(w.mode, Mode::Menu(_)) {
+            w.step(Intent::Cancel);
+        }
+        let e = w.entities.iter_mut().find(|e| e.addr == who).unwrap();
+        (e.zone, e.pos) = (5, (1, 1));
+    }
+    events
+}
+
+#[test]
+fn every_quest_can_be_finished() {
+    for n in 0..content().quests.len() {
+        let mut w = world(1);
+        let quest = w.content.quests[n].clone();
+        assert_eq!(w.quest_status(n), Status::Unknown);
+        let def = w.content.actor(&quest.giver).unwrap();
+        assert_eq!(w.quest_mark(def), Some('!'));
+        chat(&mut w, &quest.giver, 1);
+        assert_eq!(w.quest_status(n), Status::Unknown, "a first meeting is not a job offer");
+        chat(&mut w, &quest.giver, 1);
+        assert_eq!(w.quest_status(n), Status::Active, "{}", quest.title);
+        assert!(!w.quest_hint(n).is_empty());
+        match &quest.goal {
+            Goal::Talk(stops) => {
+                for (who, ..) in stops {
+                    assert_eq!(w.quest_mark(w.content.actor(who).unwrap()), Some('?'));
+                    chat(&mut w, who, 2);
+                }
+            }
+            Goal::Give(item, _) => {
+                wear(&mut w, item);
+            }
+            Goal::Clear(foe, _) => {
+                let def = w.content.actor(foe);
+                w.entities.retain(|e| Some(e.def) != def);
+            }
+            Goal::Leaks(..) => {
+                let bess = addr(&w, "baker");
+                for s in [Slot::Atk, Slot::Def, Slot::Wit, Slot::Luck] {
+                    w.estate.heap.swap_ptr(w.hero, bess, s).unwrap();
+                }
+            }
+        }
+        assert_eq!(w.quest_status(n), Status::Ready, "{}", quest.title);
+        let food = w.bag().len();
+        let events = chat(&mut w, &quest.giver, 1);
+        assert_eq!(w.quest_status(n), Status::Done);
+        assert!(events.iter().any(|e| matches!(e, GameEvent::Alert(s) if s.contains("QUEST DONE"))));
+        assert_eq!(w.bag().len() < food, matches!(quest.goal, Goal::Give(..)), "the goose eats it");
+        if let Some(home) = &quest.moves_to {
+            w.step(Intent::Wait);
+            chat(&mut w, &quest.giver, 1);
+            assert!(w.content.actor(home).is_some());
+        }
+    }
+}
+
+#[test]
+fn quests_outlive_heirs_but_not_the_people_in_them() {
+    let mut w = world(1);
+    let n = w.content.quests.iter().position(|q| q.giver == "baker").unwrap();
+    chat(&mut w, "baker", 2);
+    let hero = w.hero;
+    set(&mut w, hero, Slot::Hp, 0);
+    w.step(Intent::Wait);
+    w.step(Intent::Choose(0));
+    assert_eq!((w.heir, w.quest_status(n)), (2, Status::Active));
+    let orphan = addr(&w, "orphan");
+    set(&mut w, orphan, Slot::Hp, 0);
+    w.step(Intent::Wait);
+    assert_eq!(w.quest_status(n), Status::Lapsed);
+}
+
+#[test]
+fn the_player_chooses_what_the_next_heir_gets() {
+    for (will, picks) in [(false, 1), (true, 2)] {
+        let mut w = world(1);
+        for id in ["biscuit", "off_by_one", "raffle_ticket"] {
+            wear(&mut w, id);
+        }
+        if will {
+            wear(&mut w, "unsigned_will");
+        }
+        let hero = w.hero;
+        set(&mut w, hero, Slot::Hp, 0);
+        w.step(Intent::Wait);
+        w.step(Intent::Choose(0));
+        for _ in 0..picks {
+            assert!(matches!(&w.mode, Mode::Menu(m) if matches!(m.kind, MenuKind::Keepsake(..))));
+            w.step(Intent::Choose(1));
+        }
+        assert_eq!(w.heir, 2);
+        let got: Vec<_> = w.bag().iter().map(|b| w.content.items[b.2].id().to_owned()).collect();
+        assert_eq!(got, ["off_by_one", "raffle_ticket"][..picks]);
+    }
+}
+
+#[test]
+fn a_route_never_treads_on_a_relic() {
+    let mut w = world(1);
+    let relic = w.content.item("null_urn").unwrap();
+    w.floor.push((0, (w.pos.0 + 1, w.pos.1), relic));
+    let to = (w.pos.0 + 3, w.pos.1);
+    assert_ne!(w.route(to), Some((w.pos.0 + 1, w.pos.1)));
+    assert_eq!(w.route((w.pos.0 + 1, w.pos.1)), Some((w.pos.0 + 1, w.pos.1)), "unless asked to");
 }

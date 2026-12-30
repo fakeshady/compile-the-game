@@ -12,9 +12,20 @@ cargo run --release -p ce-game
 
 Add `-- --mute` for silence, or `-- --seed 42` for a fixed game. Press `F1` in the game for help, `-` and `+` for volume, `m` to mute.
 
+| | Keyboard | Mouse |
+|---|---|---|
+| Move | WASD or arrows | click where to go |
+| Talk, confirm | `E`, `Enter` | click them, or the choice |
+| Wait a turn | `Space` | click yourself |
+| Fight | A/D to highlight and `E`, or `1` to `7` | click a button |
+| Bag, quests, memory | `I`, `J`, `Tab` | buttons along the bottom |
+| Back, menu | `Esc` | right click goes back |
+
+A `!` over someone's head means they have a quest for you. A `?` means a quest is waiting on them.
+
 No music? Check that Windows itself is not muted. If the game cannot open a sound device, the title screen says so.
 
-All six zones and four endings are playable. The game saves when you change zone, die or quit.
+All six zones, eleven quests and four endings are playable. The game saves when you change zone, die or quit.
 
 ## For developers
 

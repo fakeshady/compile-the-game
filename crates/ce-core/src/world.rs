@@ -32,6 +32,8 @@ pub enum Dir {
 pub enum Intent {
     Move(Dir),
     Interact,
+    /// Interact with one particular neighbouring tile.
+    InteractAt(Pos),
     Wait,
     Attack,
     Defend,
@@ -90,6 +92,8 @@ pub enum MenuKind {
     Shop,
     LevelUp,
     Probate,
+    /// The stat already chosen, how many items may pass on, and the pockets chosen so far.
+    Keepsake(Slot, usize, Vec<u16>),
     Ending(Vec<Ending>),
 }
 
@@ -352,7 +356,7 @@ impl World {
     }
 
     /// The nearest walkable, unoccupied tile, starting with `pos` itself.
-    fn free_near(&self, zone: usize, pos: Pos) -> Pos {
+    pub(crate) fn free_near(&self, zone: usize, pos: Pos) -> Pos {
         let mut queue = VecDeque::from([pos]);
         let mut seen = std::collections::BTreeSet::from([pos]);
         while let Some(at) = queue.pop_front() {
@@ -371,11 +375,22 @@ impl World {
 
     /// First step of a shortest path around walls and people, or `None` if out of range.
     pub fn path_step(&self, from: Pos, to: Pos, limit: usize) -> Option<Pos> {
-        let things = &self.content.zones[self.zone].things;
-        let signs: Vec<Pos> = (things.iter())
-            .filter(|(_, t)| matches!(t, Thing::Sign(_)))
-            .filter_map(|(&glyph, _)| self.content.find(self.zone, glyph))
-            .collect();
+        self.search(from, to, limit, &self.tiles(|t| matches!(t, Thing::Sign(_))))
+    }
+
+    /// The hero's next step towards `to`, never treading on a relic or an exit along the way.
+    pub fn route(&self, to: Pos) -> Option<Pos> {
+        let mut avoid = self.tiles(|t| matches!(t, Thing::Sign(_) | Thing::Exit(..) | Thing::Gate(..)));
+        avoid.extend(self.floor.iter().filter(|f| f.0 == self.zone).map(|f| f.1));
+        self.search(self.pos, to, usize::MAX, &avoid)
+    }
+
+    fn tiles(&self, which: impl Fn(&Thing) -> bool) -> Vec<Pos> {
+        let things = self.content.zones[self.zone].things.iter();
+        things.filter(|(_, t)| which(t)).filter_map(|(&g, _)| self.content.find(self.zone, g)).collect()
+    }
+
+    fn search(&self, from: Pos, to: Pos, limit: usize, avoid: &[Pos]) -> Option<Pos> {
         let mut dist = BTreeMap::from([(to, 0usize)]);
         let mut queue = VecDeque::from([to]);
         while let Some(at) = queue.pop_front() {
@@ -390,7 +405,7 @@ impl World {
                     let steps_aside = e.kind == Kind::Corpse || (e.kind == Kind::Resident && e.tracking);
                     from != self.pos || !steps_aside
                 });
-                let open = self.content.walkable(self.zone, next) && !blocked && !signs.contains(&next);
+                let open = self.content.walkable(self.zone, next) && !blocked && !avoid.contains(&next);
                 if open && !dist.contains_key(&next) {
                     dist.insert(next, d + 1);
                     queue.push_back(next);
@@ -415,7 +430,8 @@ impl World {
                 self.walk(to);
             }
             Intent::Wait => self.end_turn(),
-            Intent::Interact => self.interact(),
+            Intent::Interact => self.interact(&neighbours(self.pos)),
+            Intent::InteractAt(at) if neighbours(self.pos).contains(&at) => self.interact(&[at]),
             Intent::OpenBag => {
                 let now = self.steps;
                 for (_, item, def) in self.bag() {
@@ -504,8 +520,8 @@ impl World {
         self.end_turn();
     }
 
-    fn interact(&mut self) {
-        for at in neighbours(self.pos) {
+    fn interact(&mut self, tiles: &[Pos]) {
+        for &at in tiles {
             if let Some(i) = self.entity_at(self.zone, at) {
                 match self.entities[i].kind {
                     Kind::Resident => self.talk(i),
@@ -645,11 +661,11 @@ impl World {
         self.talks += 1;
         self.entities[i].talks += 1;
         // Alternate, so a permanent condition cannot hide someone's story.
-        match self.reaction(addr) {
-            Some(line) if self.entities[i].talks % 2 == 1 => {
-                self.out.push(GameEvent::Speak(self.entities[i].def, line))
-            }
-            _ => self.next_story(i, &talk.lines),
+        // The first meeting is always their own words. After that, business comes first.
+        let business = if self.entities[i].talks > 1 { self.quest_talk(i) } else { None };
+        match business.or_else(|| self.reaction(addr).filter(|_| self.entities[i].talks % 2 == 1)) {
+            Some(line) => self.out.push(GameEvent::Speak(self.entities[i].def, line)),
+            None => self.next_story(i, &talk.lines),
         }
         if self.bonuses().any(|b| b == Bonus::ExtraLine) {
             self.next_story(i, &talk.lines);
@@ -720,6 +736,15 @@ impl World {
         let _ = heap.set_bag(self.hero, pocket, Addr::NULL);
     }
 
+    /// One helping gone.
+    pub(crate) fn use_up(&mut self, pocket: u16, item: Addr) {
+        let left = self.charges(item).saturating_sub(1);
+        let _ = self.estate.heap.write(Addr(item.0 + 2), left);
+        if left == 0 {
+            self.destroy(pocket, item);
+        }
+    }
+
     fn drop_item(&mut self, pocket: u16) {
         let Some((n, item, def)) = self.bag().into_iter().find(|b| b.0 == pocket) else {
             return self.refuse("That pocket points at nothing.");
@@ -756,11 +781,7 @@ impl World {
         let _ = self.estate.heap.set_stat(self.hero, Slot::Hp, healed);
         self.say(text.clone());
         self.say(format!("You recover {} HP.", healed - hp));
-        let left = self.charges(item).saturating_sub(1);
-        let _ = self.estate.heap.write(Addr(item.0 + 2), left);
-        if left == 0 {
-            self.destroy(n, item);
-        }
+        self.use_up(n, item);
         self.trigger(|r| r == Refire::OnHeal, foe);
         true
     }
@@ -943,7 +964,12 @@ impl World {
                     )),
                 }
             }
-            MenuKind::Probate => self.succeed(HEIRLOOMS[n]),
+            MenuKind::Probate => self.open_keepsake(HEIRLOOMS[n], self.keepsakes(), Vec::new()),
+            MenuKind::Keepsake(slot, keep, mut chosen) => {
+                let pick = self.bag().into_iter().map(|b| b.0).filter(|p| !chosen.contains(p)).nth(n);
+                chosen.extend(pick);
+                self.open_keepsake(slot, keep, chosen);
+            }
             MenuKind::Ending(endings) => self.end(endings[n]),
         }
     }
@@ -1067,7 +1093,32 @@ impl World {
         self.mode = Mode::Menu(Menu { kind: MenuKind::Probate, title, options });
     }
 
-    fn succeed(&mut self, slot: Slot) {
+    /// How many items an heir may leave to the next.
+    fn keepsakes(&self) -> usize {
+        let extra = |b| if let Bonus::ExtraInheritance(n) = b { usize::from(n) } else { 0 };
+        1 + self.bonuses().map(extra).sum::<usize>()
+    }
+
+    /// Asks which item passes on, unless there is nothing left to decide.
+    fn open_keepsake(&mut self, slot: Slot, keep: usize, chosen: Vec<u16>) {
+        let bag = self.bag();
+        if bag.len() <= keep {
+            return self.succeed(slot, bag.iter().map(|b| b.0).collect());
+        }
+        if chosen.len() >= keep {
+            return self.succeed(slot, chosen);
+        }
+        let options = (bag.iter().filter(|b| !chosen.contains(&b.0)))
+            .map(|b| self.content.items[b.2].name().to_owned())
+            .collect();
+        let title = match keep - chosen.len() {
+            1 => "PROBATE - which item passes on?".to_owned(),
+            n => format!("PROBATE - which {n} items pass on?"),
+        };
+        self.mode = Mode::Menu(Menu { kind: MenuKind::Keepsake(slot, keep, chosen), title, options });
+    }
+
+    fn succeed(&mut self, slot: Slot, pockets: Vec<u16>) {
         let late = self.hero;
         let def = self.content.actor("heir").expect("validated");
         let mut stats = stats_of(&self.content.actors[def]);
@@ -1075,11 +1126,7 @@ impl World {
         let gold = self.estate.gold(late).unwrap_or(0).max(0);
         let tax = (i32::from(gold) * 40 / 100) as i16;
         stats.gold = gold - tax;
-        let keep = 1 + self
-            .bonuses()
-            .map(|b| if let Bonus::ExtraInheritance(n) = b { usize::from(n) } else { 0 })
-            .sum::<usize>();
-        let heirlooms: Vec<_> = self.bag().into_iter().take(keep).collect();
+        let heirlooms: Vec<_> = self.bag().into_iter().filter(|b| pockets.contains(&b.0)).collect();
         let Some(hero) = self.estate.spawn(def as u16, stats, 0) else {
             self.say("There is no room in the estate for another heir.");
             self.mode = Mode::Escheat;

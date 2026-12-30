@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::heap::Slot;
 use crate::leak::LeakOp;
+use crate::quest::{self, QuestDef};
 
 pub const MAP_W: usize = 46;
 pub const MAP_H: usize = 15;
@@ -184,6 +185,7 @@ pub struct Content {
     pub actors: Vec<ActorDef>,
     pub items: Vec<ItemDef>,
     pub zones: Vec<ZoneDef>,
+    pub quests: Vec<QuestDef>,
     /// One per zone, in the same order.
     pub maps: Vec<Vec<Vec<char>>>,
 }
@@ -194,7 +196,13 @@ fn is_terrain(c: char) -> bool {
 
 impl Content {
     /// `maps` pairs each map name with its text. Every problem is reported, not just the first.
-    pub fn load(actors: &str, items: &str, zones: &str, maps: &[(&str, &str)]) -> Result<Self, Vec<String>> {
+    pub fn load(
+        actors: &str,
+        items: &str,
+        zones: &str,
+        quests: &str,
+        maps: &[(&str, &str)],
+    ) -> Result<Self, Vec<String>> {
         let options = ron::Options::default();
         let mut errors = Vec::new();
         let mut content = Self {
@@ -205,6 +213,10 @@ impl Content {
             items: options
                 .from_str(items)
                 .map_err(|e| errors.push(format!("items.ron: {e}")))
+                .unwrap_or_default(),
+            quests: options
+                .from_str(quests)
+                .map_err(|e| errors.push(format!("quests.ron: {e}")))
                 .unwrap_or_default(),
             zones: Vec::new(),
             maps: Vec::new(),
@@ -319,6 +331,7 @@ impl Content {
         if self.actor("heir").is_none() {
             bad.push("no actor called heir".into());
         }
+        quest::validate(self, &mut bad);
         bad
     }
 
