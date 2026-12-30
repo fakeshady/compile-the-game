@@ -319,7 +319,7 @@ impl World {
             Trick::Escalate => f.round as i16 - 1,
             Trick::Borrow => {
                 let leaks = self.estate.leak_count(self.hero) - u8::from(f.loan.is_some());
-                3 * i16::from(leaks)
+                i16::from(leaks)
             }
             _ => 0,
         }

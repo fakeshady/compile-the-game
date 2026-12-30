@@ -1,6 +1,6 @@
 //! The whole game state and the one function that changes it: `World::step`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use rand::{RngExt, SeedableRng};
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::{Estate, Stats};
 use crate::combat::Fight;
-use crate::content::{ActorDef, Bonus, Content, ItemDef, Refire, Thing};
+use crate::content::{ActorDef, Bonus, Content, ItemDef, MAP_H, MAP_W, Refire, Thing};
 use crate::heap::{Addr, BAG_SLOTS, ITEMS, Slot};
 use crate::leak::{self, LeakOp, Outcome, Pos};
 
@@ -391,24 +391,33 @@ impl World {
     }
 
     fn search(&self, from: Pos, to: Pos, limit: usize, avoid: &[Pos]) -> Option<Pos> {
-        let mut dist = BTreeMap::from([(to, 0usize)]);
-        let mut queue = VecDeque::from([to]);
-        while let Some(at) = queue.pop_front() {
-            let d = dist[&at];
+        let index = |(x, y): Pos| {
+            let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
+            (x < MAP_W && y < MAP_H).then_some(y * MAP_W + x)
+        };
+        // Everything not to be stepped on, including where the search has already been.
+        let mut shut = [false; MAP_W * MAP_H];
+        for e in self.entities.iter().filter(|e| e.zone == self.zone) {
+            // The hero can trade places with followers and the dead. Nobody else can.
+            let steps_aside = e.kind == Kind::Corpse || (e.kind == Kind::Resident && e.tracking);
+            if from != self.pos || !steps_aside {
+                index(e.pos).into_iter().for_each(|i| shut[i] = true);
+            }
+        }
+        avoid.iter().chain([&to]).filter_map(|&at| index(at)).for_each(|i| shut[i] = true);
+        let mut queue = VecDeque::from([(to, 0usize)]);
+        while let Some((at, d)) = queue.pop_front() {
+            if d >= limit {
+                return None;
+            }
             for next in neighbours(at) {
                 if next == from {
-                    return (d < limit).then_some(at);
+                    return Some(at);
                 }
-                // The hero can trade places with followers and the dead. Nobody else can.
-                let blocked = self.entity_at(self.zone, next).is_some_and(|i| {
-                    let e = &self.entities[i];
-                    let steps_aside = e.kind == Kind::Corpse || (e.kind == Kind::Resident && e.tracking);
-                    from != self.pos || !steps_aside
-                });
-                let open = self.content.walkable(self.zone, next) && !blocked && !avoid.contains(&next);
-                if open && !dist.contains_key(&next) {
-                    dist.insert(next, d + 1);
-                    queue.push_back(next);
+                let Some(i) = index(next) else { continue };
+                if !shut[i] && self.content.walkable(self.zone, next) {
+                    shut[i] = true;
+                    queue.push_back((next, d + 1));
                 }
             }
         }

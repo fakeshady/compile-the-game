@@ -223,6 +223,44 @@ mod tests {
         assert!(matches!(app.screen, Screen::Play), "the right button backs out");
     }
 
+    /// Holding a key walks at one steady speed, and a tap is one step.
+    #[test]
+    fn walking_has_a_constant_speed() {
+        use crate::app::PACE;
+        use ce_core::world::Dir;
+        let mut app = played("space s*2 d*2"); // on the way to the corridor's long wall
+        let mut steps = Vec::new();
+        app.press(Dir::Left);
+        for frame in 0..60u32 {
+            app.hold(Some(Dir::Left));
+            let before = app.world.pos;
+            app.tick();
+            app.pace();
+            if app.world.pos != before {
+                steps.push(frame);
+            }
+        }
+        assert!(steps.len() >= 5, "{steps:?}");
+        assert!(steps.windows(2).all(|p| p[1] - p[0] == PACE), "uneven: {steps:?}");
+        let bumps = app.log.iter().filter(|l| l.contains("load-bearing")).count();
+        assert_eq!(bumps, 1, "leaning on a wall says so once");
+
+        app.hold(None);
+        // Tapping very quickly is no faster than holding, and one tap is one step.
+        let x = app.world.pos.0;
+        for _ in 0..4 * PACE {
+            app.press(Dir::Right);
+            app.tick();
+            app.pace();
+        }
+        assert!(app.world.pos.0 - x <= 5);
+        (0..20).for_each(|_| app.pace());
+        let x = app.world.pos.0;
+        app.press(Dir::Right);
+        (0..20).for_each(|_| app.pace());
+        assert_eq!(app.world.pos.0, x + 1);
+    }
+
     #[test]
     fn hammering_enter_cannot_choose_an_inheritance() {
         let mut app = played("space");

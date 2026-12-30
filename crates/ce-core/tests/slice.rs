@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use ce_core::bot::{self, Bot};
 use ce_core::content::{Content, ItemDef};
 use ce_core::heap::{Addr, Slot};
 use ce_core::quest::{Goal, Status};
@@ -369,116 +370,24 @@ fn fights_are_neither_free_nor_hopeless() {
     assert!(win_rate("undertaker", 18) >= 60, "the goose should be worth it");
 }
 
-/// What a sensible player does in a fight: steal an absurd ATK, otherwise attack.
-fn fight_on(w: &mut World) {
-    let Mode::Combat(f) = &w.mode else { return };
-    let (foe, cycles) = (f.acting(), f.cycles);
-    let theirs = w.estate.effective(foe, Slot::Atk);
-    let pinned = w.estate.heap.is_pinned(foe, Slot::Atk).unwrap();
-    let steal = theirs > 25 && theirs > w.estate.effective(w.hero, Slot::Atk) && !pinned;
-    w.step(if steal && cycles >= w.swap_cost() { Intent::Swap(Slot::Atk) } else { Intent::Attack });
-}
-
-/// Walks somewhere, fighting whatever objects and drinking when hurt. Stops at the target,
-/// in another zone, or when the game is over.
-fn journey(w: &mut World, to: (i16, i16), fountain: Option<(i16, i16)>) {
-    let zone = w.zone;
-    for _ in 0..600 {
-        match &w.mode {
-            Mode::Combat(_) => fight_on(w),
-            Mode::Menu(m) if matches!(m.kind, MenuKind::Ending(_)) => return,
-            Mode::Menu(m) if m.kind == MenuKind::LevelUp => {
-                w.step(Intent::Choose(0));
-            }
-            Mode::Menu(_) => {
-                w.step(Intent::Choose(1)); // ATK, at probate
-            }
-            Mode::Escheat | Mode::Ended(..) => return,
-            Mode::Explore if w.pos == to || w.zone != zone => return,
-            Mode::Explore => {
-                let thirsty =
-                    w.estate.effective(w.hero, Slot::Hp) * 3 < w.estate.effective(w.hero, Slot::MaxHp) * 2;
-                match fountain.filter(|_| thirsty) {
-                    Some((x, y)) if w.pos == (x, y) => {
-                        w.step(Intent::Move(Dir::Down));
-                    }
-                    Some(f) => walk_to(w, f),
-                    None => walk_to(w, to),
-                }
-            }
-        }
+/// A small, loose version of `ce-game sim`, which has the real targets.
+#[test]
+fn bots_can_finish_the_game_and_never_get_stuck() {
+    let c = content();
+    for (bot, least) in [(Bot::Careful, 16), (Bot::Greedy, 28), (Bot::Random, 0)] {
+        let s = bot::simulate(&c, bot, 48);
+        println!("{bot:?}: {} of 48, median heir {}, {:?}", s.finished, s.heirs, s.deaths);
+        assert!(s.stuck.is_empty(), "{bot:?} got stuck: {:?}", s.stuck);
+        assert!(s.finished >= least, "{bot:?} finished only {} of 48", s.finished);
     }
-    panic!("never reached {to:?} in zone {zone}: at {:?}", w.pos);
-}
-
-const POND: (i16, i16) = (21, 5);
-const STAIRS: (i16, i16) = (30, 1);
-
-/// Goose, ring, town, Undertaker. Returns false if the bot ran out of heirs.
-fn to_the_undertakers_grave(w: &mut World) -> bool {
-    meet(w, "goose");
-    journey(w, RING, None);
-    journey(w, (40, 12), None);
-    assert_eq!(w.zone, 1);
-    journey(w, (43, 7), Some(POND));
-    assert_eq!(w.zone, 2);
-    journey(w, (STAIRS.0, STAIRS.1 + 1), Some((22, 9)));
-    w.facts.contains("undertaker")
 }
 
 #[test]
-fn a_bot_can_get_from_the_title_to_a_dead_undertaker() {
-    for seed in 0..10 {
-        let mut w = world(seed);
-        assert!(to_the_undertakers_grave(&mut w), "seed {seed}: the Undertaker won");
-        assert_eq!(w.zone, 2, "the stairs are chained until the Borrow Checker is dead too");
-    }
-}
-
-/// The whole game, played by something with no imagination.
-#[test]
-fn a_bot_can_finish_the_game() {
-    let mut heirs = Vec::new();
-    let mut deaths = std::collections::BTreeMap::<&str, u32>::new();
-    for seed in 0..40 {
-        let mut w = world(seed);
-        let mut reached = "the Stack";
-        // Zone, where to go, where to drink on the way.
-        let plan = [
-            (2, (3, 13), Some((22, 9)), "the town"),
-            (1, (44, 8), Some(POND), "the Cemetery"),
-            (3, (42, 13), Some((21, 11)), "the dentures"),
-            (3, (1, 8), Some((21, 11)), "the town again"),
-            (1, (43, 7), Some(POND), "the Stack again"),
-            (2, STAIRS, Some((22, 9)), "the Basement"),
-            (4, (40, 13), Some((32, 4)), "/dev/null"),
-            (5, (41, 7), Some((9, 9)), "the end"),
-        ];
-        let alive = to_the_undertakers_grave(&mut w);
-        *deaths.entry(reached).or_default() += u32::from(w.heir) - 1;
-        if alive {
-            for (zone, to, fountain, name) in plan {
-                if w.mode.is_over() {
-                    break;
-                }
-                assert_eq!(w.zone, zone, "seed {seed}: on the way to {name}");
-                let before = w.heir;
-                journey(&mut w, to, fountain);
-                *deaths.entry(name).or_default() +=
-                    u32::from(w.heir - before) + u32::from(w.mode == Mode::Escheat);
-                reached = name;
-            }
-        }
-        if let Mode::Menu(m) = &w.mode {
-            assert!(matches!(m.kind, MenuKind::Ending(_)), "seed {seed}: {m:?}");
-            heirs.push(w.heir);
-        } else {
-            assert_eq!(w.mode, Mode::Escheat, "seed {seed} is stuck after {reached}");
-        }
-    }
-    println!("deaths on the way to: {deaths:?}");
-    println!("{} of 40 finished, using heirs {heirs:?}", heirs.len());
-    assert!(heirs.len() >= 10, "only {} of 40 finished", heirs.len());
+fn a_route_stops_at_its_limit() {
+    let w = world(1);
+    let to = (w.pos.0 + 4, w.pos.1);
+    assert!(w.path_step(w.pos, to, 3).is_none());
+    assert_eq!(w.path_step(w.pos, to, 4), Some((w.pos.0 + 1, w.pos.1)));
 }
 
 fn set(w: &mut World, a: Addr, s: Slot, v: i16) {

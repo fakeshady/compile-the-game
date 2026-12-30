@@ -9,7 +9,7 @@ use ce_core::leak::Pos;
 use ce_core::quest::Status;
 use ce_core::world::{Ending, Kind, MAX_HEIRS, Mode, slot_name};
 
-use crate::app::{App, Click, Key, Screen, VERBS, Verb};
+use crate::app::{App, Click, Key, PACE, Screen, VERBS, Verb};
 use crate::canvas::{Canvas, H, Light, W, lit, mix, shade};
 use crate::sprites::Sheet;
 
@@ -223,7 +223,12 @@ impl View {
         let glide = |from: (f32, f32), to: (i16, i16)| {
             let to = (f32::from(to.0), f32::from(to.1));
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-            if jump || dx.abs() + dy.abs() > 3.0 { to } else { (from.0 + dx * 0.3, from.1 + dy * 0.3) }
+            if jump || dx.abs() + dy.abs() > 3.0 {
+                return to;
+            }
+            // A constant speed that finishes one tile exactly as the next step begins.
+            let part = |d: f32| d.clamp(-1.0 / PACE as f32, 1.0 / PACE as f32) * d.abs().max(1.0);
+            (from.0 + part(dx), from.1 + part(dy))
         };
         self.hero = glide(self.hero, w.pos);
         let here = w.entities.iter().filter(|e| e.zone == w.zone);
@@ -235,7 +240,7 @@ impl View {
             .collect();
         let want = (self.hero.0 * TILE as f32 + 8.0 - VIEW_W as f32 / 2.0)
             .clamp(0.0, (MAP_W as i32 * TILE - VIEW_W) as f32);
-        self.camera = if jump { want } else { self.camera + (want - self.camera) * 0.15 };
+        self.camera = if jump { want } else { self.camera + (want - self.camera) * 0.25 };
     }
 
     /// What is under this pixel.

@@ -34,3 +34,9 @@ Start with `AGENTS.md`. To see the game without opening a window:
 ```text
 cargo run -p ce-game -- headless --keys "space down*2 right*4" --png shot.png
 ```
+
+To let bots play whole games and print a balance report:
+
+```text
+cargo run --release -p ce-game -- sim --runs 500
+```

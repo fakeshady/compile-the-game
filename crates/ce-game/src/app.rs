@@ -117,8 +117,16 @@ pub struct App {
     pub focus: Option<usize>,
     pub hover: Option<Click>,
     walk: Option<Goal>,
+    /// A direction just pressed, one still down, and frames until the next step may be taken.
+    pressed: Option<Dir>,
+    held: Option<Dir>,
+    rest: u32,
+    /// Holding a key has run into something. Nothing more happens until it is pressed again.
+    halted: bool,
 }
 
+/// Animation frames per step, however the hero is told to walk: about six tiles a second.
+pub const PACE: u32 = 5;
 const FLASH_FRAMES: u8 = 24; // about 800 ms at 33 ms a frame
 pub const IMPACT_FRAMES: u8 = 14;
 
@@ -153,6 +161,10 @@ impl App {
             focus: Some(0),
             hover: None,
             walk: None,
+            pressed: None,
+            held: None,
+            rest: 0,
+            halted: false,
         }
     }
 
@@ -329,7 +341,6 @@ impl App {
                     }
                     None => None,
                 };
-                self.stride();
             }
         }
         self.settle(&before);
@@ -337,9 +348,8 @@ impl App {
 
     /// The right button: back out of whatever this is.
     pub fn back(&mut self) {
-        let exploring = matches!(self.screen, Screen::Play) && self.world.mode == Mode::Explore;
         if self.walk.take().is_none()
-            && !exploring
+            && !self.exploring()
             && !matches!(self.screen, Screen::Title)
             && !self.world.mode.is_over()
         {
@@ -359,8 +369,60 @@ impl App {
         self.walk.is_some()
     }
 
+    pub fn exploring(&self) -> bool {
+        matches!(self.screen, Screen::Play) && self.world.mode == Mode::Explore
+    }
+
+    /// A direction key went down. Remembered until the next step, so a quick tap is never lost.
+    pub fn press(&mut self, dir: Dir) {
+        self.walk = None;
+        self.pressed = Some(dir);
+        self.halted = false;
+    }
+
+    /// Which direction key is down right now.
+    pub fn hold(&mut self, dir: Option<Dir>) {
+        if dir != self.held {
+            self.held = dir;
+            self.halted = false;
+        }
+    }
+
+    /// Once per animation frame. All real-time walking happens here, at one steady speed.
+    pub fn pace(&mut self) {
+        self.rest = self.rest.saturating_sub(1);
+        if !self.exploring() {
+            self.pressed = None;
+            return;
+        }
+        if self.rest > 0 {
+            return;
+        }
+        if let Some(dir) = self.pressed.take().or(self.held.filter(|_| !self.halted)) {
+            let (pos, zone) = (self.world.pos, self.world.zone);
+            self.key(match dir {
+                Dir::Up => Key::Up,
+                Dir::Down => Key::Down,
+                Dir::Left => Key::Left,
+                Dir::Right => Key::Right,
+            });
+            // Do not lean on walls, or hear a story twice, or walk straight back out of a door.
+            self.halted = self.world.pos == pos || self.world.zone != zone || self.speech.is_some();
+            self.rest = PACE;
+        } else if self.is_walking() {
+            self.stride();
+            self.rest = PACE;
+        }
+    }
+
     /// One step of a walk started by a click. Stops as soon as anything happens.
     pub fn stride(&mut self) {
+        let before = self.place();
+        self.walk_on();
+        self.settle(&before);
+    }
+
+    fn walk_on(&mut self) {
         let Some(goal) = self.walk else { return };
         self.walk = None;
         let w = &self.world;

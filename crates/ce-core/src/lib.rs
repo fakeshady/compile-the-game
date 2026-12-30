@@ -1,5 +1,6 @@
 pub mod actor;
 pub mod alloc;
+pub mod bot;
 pub mod combat;
 pub mod content;
 pub mod heap;

@@ -10,6 +10,8 @@ mod sprites;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ce_core::bot::{self, Bot};
+use ce_core::world::Dir;
 use clap::{Parser, Subcommand};
 use minifb::{CursorStyle, KeyRepeat, MouseButton, MouseMode, Scale, ScaleMode, Window, WindowOptions};
 
@@ -34,6 +36,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Let bots play whole games, and print the balance report.
+    Sim {
+        #[arg(long, default_value_t = 500)]
+        runs: u64,
+    },
     /// Run without a window, for tests and agents.
     Headless {
         /// For example "space s*2 d*12 e tab click:300,120 back"
@@ -86,6 +93,10 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    if let Some(Command::Sim { runs }) = cli.command {
+        report(&content, runs);
+        return Ok(());
+    }
     let clock = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let mut app = App::new(content, cli.seed.unwrap_or(clock)).with_save(save::Slot::default_location());
     let audio = if cli.mute { None } else { Some(Audio::open(assets::songs()?)) };
@@ -93,6 +104,22 @@ fn main() -> anyhow::Result<()> {
         app.notice = problem;
     }
     run(app, audio)
+}
+
+fn report(content: &std::sync::Arc<ce_core::content::Content>, runs: u64) {
+    for bot in [Bot::Careful, Bot::Greedy, Bot::Random] {
+        let s = bot::simulate(content, bot, runs);
+        println!("{bot:?}: {} of {} finished, median heir {}", s.finished, s.runs, s.heirs);
+        println!("  stuck: {} {:?}", s.stuck.len(), s.stuck.first());
+        if bot != Bot::Random {
+            let rounds: Vec<String> =
+                s.rounds.iter().map(|(n, r, b)| format!("{n}{} {r}", if *b { "*" } else { "" })).collect();
+            println!("  median rounds (* boss): {}", rounds.join(", "));
+            for (who, n) in s.deaths.iter().take(12) {
+                println!("  {n:>5} deaths to {who}");
+            }
+        }
+    }
 }
 
 fn translate(key: minifb::Key) -> Option<Key> {
@@ -143,9 +170,6 @@ fn to_canvas((mx, my): (f32, f32), (ww, wh): (usize, usize)) -> Option<(i32, i32
     ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x as i32, y as i32))
 }
 
-/// Animation frames between the steps of a clicked walk.
-const STRIDE: u32 = 4;
-
 fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
     let options = WindowOptions {
         resize: true,
@@ -159,6 +183,8 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
     let mut view = View::new(&app)?;
     let mut next = Instant::now();
     let mut mouse = (None, false, false);
+    // Directions being held, oldest first. The newest one wins.
+    let mut held: Vec<Dir> = Vec::new();
     while !app.done {
         if !window.is_open() {
             // Closing the window is a perfectly good way to leave.
@@ -168,22 +194,30 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
         let now = Instant::now();
         if now >= next {
             app.tick();
-            if app.frame.is_multiple_of(STRIDE) {
-                app.stride();
-            }
+            app.pace();
             view.tick(&app);
-            next = now + FRAME;
+            // Measured from when it was due, or steps would come at uneven intervals.
+            next = (next + FRAME).max(now);
         }
         let fresh: Vec<Key> =
             window.get_keys_pressed(KeyRepeat::No).into_iter().filter_map(translate).collect();
-        for key in window.get_keys_pressed(KeyRepeat::Yes).into_iter().filter_map(translate) {
-            // Only walking repeats while held, and not into a conversation: nobody should attack,
-            // choose or hear a story twice by accident.
-            let walking = key.direction().is_some() && app.speech.is_none();
-            if walking || fresh.contains(&key) {
-                app.key(key);
+        for key in fresh {
+            match key.direction() {
+                Some(dir) if app.exploring() => {
+                    held.retain(|&d| d != dir);
+                    held.push(dir);
+                    app.press(dir);
+                }
+                _ => app.key(key),
             }
         }
+        let down = window.get_keys();
+        held.retain(|&d| down.iter().any(|&k| translate(k).and_then(Key::direction) == Some(d)));
+        if !window.is_active() {
+            // Another window will get the key-up, so nothing counts as held any more.
+            held.clear();
+        }
+        app.hold(held.last().copied());
         // The left button acts when pressed. Holding it does nothing more.
         let at = window.get_unscaled_mouse_pos(MouseMode::Discard);
         let at = at.and_then(|p| to_canvas(p, window.get_size()));
