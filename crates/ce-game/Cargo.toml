@@ -19,3 +19,7 @@ png.workspace = true
 rodio.workspace = true
 ron.workspace = true
 serde.workspace = true
+
+[features]
+# For the version people are given: no console window. See tools/package.ps1.
+package = []

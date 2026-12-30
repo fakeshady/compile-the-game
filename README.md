@@ -27,6 +27,14 @@ No music? Check that Windows itself is not muted. If the game cannot open a soun
 
 All six zones, eleven quests and four endings are playable. The game saves when you change zone, die or quit.
 
+## Give it to a friend
+
+```text
+powershell -ExecutionPolicy Bypass -File tools\package.ps1
+```
+
+This makes `dist\compile-error-inheritance-windows.zip`. It runs on 64-bit Windows with nothing installed.
+
 ## For developers
 
 Start with `AGENTS.md`. To see the game without opening a window:

@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "package", windows_subsystem = "windows")]
+
 mod app;
 mod assets;
 mod audio;
@@ -71,6 +73,22 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    if cfg!(feature = "package") {
+        // Without a console, a crash would otherwise leave no trace at all.
+        std::panic::set_hook(Box::new(|crash| leave_a_note(&crash.to_string())));
+    }
+    start().inspect_err(|e| {
+        if cfg!(feature = "package") {
+            leave_a_note(&format!("{e:?}"));
+        }
+    })
+}
+
+fn leave_a_note(problem: &str) {
+    let _ = std::fs::write(std::env::temp_dir().join("ce-game-error.txt"), problem);
+}
+
+fn start() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let content = assets::content()?;
     if let Some(Command::Headless { keys, zone, fight, weak, png, ticks, log, hash }) = cli.command {
