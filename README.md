@@ -14,7 +14,7 @@ Add `-- --mute` for silence, or `-- --seed 42` for a fixed game. Press `F1` in t
 
 No music? Check that Windows itself is not muted. If the game cannot open a sound device, the title screen says so.
 
-Zones 1 to 3 are playable so far. The game saves when you change zone, die or quit.
+All six zones and four endings are playable. The game saves when you change zone, die or quit.
 
 ## For developers
 

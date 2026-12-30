@@ -45,6 +45,21 @@ pub fn jump(app: &mut App, zone: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// For looking at a fight without finding it first.
+pub fn pick_fight(app: &mut App, id: &str, weak: bool) -> anyhow::Result<()> {
+    let w = &mut app.world;
+    let def = w.content.actor(id);
+    let Some(foe) = w.entities.iter_mut().find(|e| Some(e.def) == def) else { bail!("nobody called {id}") };
+    let addr = foe.addr;
+    (foe.zone, foe.pos) = (w.zone, (w.pos.0 + 1, w.pos.1));
+    if weak {
+        w.estate.heap.set_stat(addr, ce_core::heap::Slot::Hp, 1)?;
+    }
+    app.screen = Screen::Play;
+    app.key(Key::Right);
+    Ok(())
+}
+
 /// The current screen after `ticks` animation frames.
 pub fn picture(app: &mut App, ticks: u32) -> anyhow::Result<View> {
     let mut view = View::new(app)?;

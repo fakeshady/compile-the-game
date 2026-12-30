@@ -42,6 +42,12 @@ enum Command {
         /// Start in this zone (1 is the first) instead of at the title.
         #[arg(long)]
         zone: Option<usize>,
+        /// Start in a fight with this enemy, by its id in actors.ron.
+        #[arg(long)]
+        fight: Option<String>,
+        /// That enemy has 1 HP, to see what happens after it.
+        #[arg(long)]
+        weak: bool,
         /// Save the last screen as a PNG.
         #[arg(long)]
         png: Option<PathBuf>,
@@ -60,10 +66,13 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let content = assets::content()?;
-    if let Some(Command::Headless { keys, zone, png, ticks, log, hash }) = cli.command {
+    if let Some(Command::Headless { keys, zone, fight, weak, png, ticks, log, hash }) = cli.command {
         let mut app = App::new(content, cli.seed.unwrap_or(1));
         if let Some(n) = zone {
             headless::jump(&mut app, n)?;
+        }
+        if let Some(id) = fight {
+            headless::pick_fight(&mut app, &id, weak)?;
         }
         for key in headless::parse_keys(&keys)? {
             app.key(key);
@@ -126,6 +135,7 @@ fn translate(key: minifb::Key) -> Option<Key> {
         K::M => Key::Char('m'),
         K::N => Key::Char('n'),
         K::Q => Key::Char('q'),
+        K::R => Key::Char('r'),
         K::X => Key::Char('x'),
         K::Y => Key::Char('y'),
         _ => return None,
@@ -167,6 +177,9 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
         }
         if let Some(audio) = &audio {
             audio.update(app.track(), app.leaks(), app.volume());
+            if let Some(effect) = app.sound.take() {
+                audio.play(effect);
+            }
         }
         view.draw(&app);
         window.update_with_buffer(&view.canvas.px, w, h)?;

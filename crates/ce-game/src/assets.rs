@@ -7,6 +7,9 @@ const MAPS: &[(&str, &str)] = &[
     ("reading_room", include_str!("../assets/maps/reading_room.map")),
     ("the_stack", include_str!("../assets/maps/the_stack.map")),
     ("heapsborough", include_str!("../assets/maps/heapsborough.map")),
+    ("cemetery", include_str!("../assets/maps/cemetery.map")),
+    ("basement", include_str!("../assets/maps/basement.map")),
+    ("devnull", include_str!("../assets/maps/devnull.map")),
 ];
 
 pub fn content() -> anyhow::Result<Arc<Content>> {
@@ -26,8 +29,13 @@ pub fn songs() -> anyhow::Result<Vec<Song>> {
         ("reading_room", include_str!("../assets/music/reading_room.trk")),
         ("heapsborough", include_str!("../assets/music/heapsborough.trk")),
         ("stack", include_str!("../assets/music/stack.trk")),
+        ("cemetery", include_str!("../assets/music/cemetery.trk")),
+        ("basement", include_str!("../assets/music/basement.trk")),
+        ("devnull", include_str!("../assets/music/devnull.trk")),
         ("combat", include_str!("../assets/music/combat.trk")),
         ("boss", include_str!("../assets/music/boss.trk")),
+        ("probate", include_str!("../assets/music/probate.trk")),
+        ("ending", include_str!("../assets/music/ending.trk")),
     ];
     files
         .iter()

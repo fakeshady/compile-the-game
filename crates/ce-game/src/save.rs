@@ -10,7 +10,7 @@ use ce_core::world::World;
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever content or `World` changes in a way that breaks old saves.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -56,9 +56,21 @@ impl Slot {
         Ok(world)
     }
 
-    /// The seventh heir is dead; there is nothing left to load.
+    /// Who signed the will, for the next game to bury.
+    pub fn write_legacy(&self, who: &str) {
+        let _ = fs::write(self.0.with_file_name("legacy.txt"), who);
+    }
+
+    pub fn read_legacy(&self) -> Option<String> {
+        let text = fs::read_to_string(self.0.with_file_name("legacy.txt")).ok()?;
+        let line: String =
+            text.lines().next()?.chars().filter(|c| (' '..='~').contains(c)).take(50).collect();
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// The game is over, one way or another. Kept under another name.
     pub fn retire(&self) {
-        let _ = fs::rename(&self.0, self.0.with_extension("escheated.ron"));
+        let _ = fs::rename(&self.0, self.0.with_extension("finished.ron"));
     }
 
     /// Moves a save we could not read out of the way, so a new game cannot destroy it.
@@ -93,6 +105,9 @@ mod tests {
         assert!(slot.read(content).is_err());
         slot.set_aside().unwrap();
         assert!(!slot.exists() && folder.join("autosave.unreadable.ron").exists());
+        assert_eq!(slot.read_legacy(), None);
+        slot.write_legacy("Heir 3 v0.4");
+        assert_eq!(slot.read_legacy().as_deref(), Some("Heir 3 v0.4"));
         fs::remove_dir_all(folder).unwrap();
     }
 }

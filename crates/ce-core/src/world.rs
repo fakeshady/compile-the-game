@@ -1,6 +1,6 @@
 //! The whole game state and the one function that changes it: `World::step`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use rand::{RngExt, SeedableRng};
@@ -90,6 +90,14 @@ pub enum MenuKind {
     Shop,
     LevelUp,
     Probate,
+    Ending(Vec<Ending>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+    Free,
+    Leak,
+    Inherit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +114,14 @@ pub enum Mode {
     Menu(Menu),
     /// The seventh heir is dead and the estate has passed to the state.
     Escheat,
+    /// The Collector is dead and the player has chosen. The lines are the epilogue.
+    Ended(Ending, Vec<String>),
+}
+
+impl Mode {
+    pub fn is_over(&self) -> bool {
+        matches!(self, Self::Escheat | Self::Ended(..))
+    }
 }
 
 /// Slots offered at probate and on level up. HP is never on the list.
@@ -118,9 +134,6 @@ pub struct World {
     pub content: Arc<Content>,
     #[serde(skip)]
     pub(crate) out: Vec<GameEvent>,
-    /// Scratch for the current round; set before every use.
-    #[serde(skip)]
-    pub(crate) fight_round: u32,
     pub estate: Estate,
     pub(crate) rng: Pcg32,
     pub(crate) combat_rng: Pcg32,
@@ -139,6 +152,8 @@ pub struct World {
     pro_bono_used: bool,
     leaked_in: Vec<bool>,
     visited: Vec<bool>,
+    /// Ids of dead bosses, and `mallory` / `mallory_helped`.
+    pub facts: BTreeSet<String>,
 }
 
 pub fn slot_name(slot: Slot) -> &'static str {
@@ -166,7 +181,6 @@ impl World {
         let zones = content.zones.len();
         let mut world = Self {
             out: Vec::new(),
-            fight_round: 1,
             estate,
             rng: Pcg32::seed_from_u64(seed),
             combat_rng: Pcg32::seed_from_u64(seed ^ 0x5EED_C0DE),
@@ -184,6 +198,7 @@ impl World {
             pro_bono_used: false,
             leaked_in: vec![false; zones],
             visited: vec![false; zones],
+            facts: BTreeSet::new(),
             content,
         };
         world.visited[0] = true;
@@ -196,7 +211,7 @@ impl World {
                         world.add_actor(content.actor(id).expect("validated"), zone, pos);
                     }
                     Thing::Item(id) => world.floor.push((zone, pos, content.item(id).expect("validated"))),
-                    Thing::Sign(_) | Thing::Exit(..) => {}
+                    Thing::Sign(_) | Thing::Exit(..) | Thing::Gate(..) => {}
                 }
             }
         }
@@ -211,6 +226,10 @@ impl World {
             Mode::Escheat => {
                 self.mode = Mode::Escheat;
                 self.refuse("The estate is closed.");
+            }
+            Mode::Ended(ending, lines) => {
+                self.mode = Mode::Ended(ending, lines);
+                self.refuse("The estate is closed. Kindly, this time.");
             }
         }
         self.reap();
@@ -352,6 +371,11 @@ impl World {
 
     /// First step of a shortest path around walls and people, or `None` if out of range.
     pub fn path_step(&self, from: Pos, to: Pos, limit: usize) -> Option<Pos> {
+        let things = &self.content.zones[self.zone].things;
+        let signs: Vec<Pos> = (things.iter())
+            .filter(|(_, t)| matches!(t, Thing::Sign(_)))
+            .filter_map(|(&glyph, _)| self.content.find(self.zone, glyph))
+            .collect();
         let mut dist = BTreeMap::from([(to, 0usize)]);
         let mut queue = VecDeque::from([to]);
         while let Some(at) = queue.pop_front() {
@@ -366,7 +390,7 @@ impl World {
                     let steps_aside = e.kind == Kind::Corpse || (e.kind == Kind::Resident && e.tracking);
                     from != self.pos || !steps_aside
                 });
-                let open = self.content.walkable(self.zone, next) && !blocked;
+                let open = self.content.walkable(self.zone, next) && !blocked && !signs.contains(&next);
                 if open && !dist.contains_key(&next) {
                     dist.insert(next, d + 1);
                     queue.push_back(next);
@@ -448,6 +472,12 @@ impl World {
                     return;
                 }
                 Thing::Exit(zone, arrive) => return self.travel(*zone, *arrive),
+                Thing::Gate(zone, arrive, bosses, locked) => {
+                    if bosses.iter().all(|b| self.facts.contains(b)) {
+                        return self.travel(*zone, *arrive);
+                    }
+                    return self.say(locked.clone());
+                }
                 _ => {}
             }
         }
@@ -556,7 +586,7 @@ impl World {
 
     /// Anyone whose HP cell ran out while nobody was looking.
     fn reap(&mut self) {
-        if matches!(self.mode, Mode::Combat(_) | Mode::Escheat) {
+        if self.mode.is_over() || matches!(self.mode, Mode::Combat(_)) {
             return;
         }
         let empty = |w: &Self, a: Addr| w.estate.heap.stat(a, Slot::Hp).is_ok_and(|hp| hp < 1);
@@ -626,6 +656,9 @@ impl World {
         }
         if def.follows {
             self.entities[i].tracking = true;
+        }
+        if def.id == "mallory" && self.facts.insert("mallory".into()) {
+            self.alert("MALLORY HEAP is not dead. Nobody was pointing at her. You are, now.");
         }
         if def.id == "goose" {
             self.trigger(|r| r == Refire::OnHonk, None);
@@ -911,6 +944,7 @@ impl World {
                 }
             }
             MenuKind::Probate => self.succeed(HEIRLOOMS[n]),
+            MenuKind::Ending(endings) => self.end(endings[n]),
         }
     }
 
@@ -946,6 +980,63 @@ impl World {
             let name = self.name(other);
             self.say(format!("{name} gets theirs back, and looks briefly surprised."));
         }
+    }
+
+    // --- endings -----------------------------------------------------------
+
+    pub(crate) fn open_endings(&mut self) {
+        let leaks = self.estate.leak_count(self.hero);
+        let mut choices = vec![(Ending::Free, "Free the estate. Everyone, properly.")];
+        if leaks >= 3 {
+            choices.push((Ending::Leak, "mem::forget. Nobody is ever collected."));
+        }
+        if leaks == 0 {
+            choices.push((Ending::Inherit, "Sign the will. It becomes yours."));
+        }
+        let (endings, options) = choices.into_iter().map(|(e, text)| (e, text.to_owned())).unzip();
+        let title = "THE COLLECTOR IS GONE. WHAT NOW?".into();
+        self.mode = Mode::Menu(Menu { kind: MenuKind::Ending(endings), title, options });
+    }
+
+    fn end(&mut self, ending: Ending) {
+        let content = self.content.clone();
+        let lines = match ending {
+            Ending::Free => {
+                let mut lines = Vec::new();
+                for e in self.entities.iter().filter(|e| e.kind == Kind::Resident) {
+                    let def = &content.actors[e.def];
+                    if let Some(talk) = &def.talk {
+                        lines.push(format!("{}: {}", def.name, talk.goodbye));
+                    }
+                }
+                self.entities.clear();
+                // Everything between the null page and the will.
+                for at in (0x0100..crate::heap::ROM_BASE).step_by(2) {
+                    let _ = self.estate.heap.write(Addr(at), 0);
+                }
+                lines.push("0 bytes in use.".into());
+                lines
+            }
+            Ending::Leak => [
+                "You forget to free anything. It is the kindest thing you have ever done.",
+                "The town cannot be collected. Everyone in it points at someone.",
+                "Bess opens at nine. Bess will always open at nine.",
+                "The Orphan is forty-seven for ever, and has stopped minding.",
+                "Once a century somebody asks how much memory is left. Nobody looks.",
+                "The goose outlives the sun. It seems disappointed.",
+            ]
+            .map(String::from)
+            .to_vec(),
+            Ending::Inherit => vec![
+                "You sign. The ink was already dry, and it was already your name.".into(),
+                "Mr. Thread shakes your hand and bills you for it.".into(),
+                "You are the base class now. Others will be derived from you.".into(),
+                "They will have your eyes, your debts and your default arguments.".into(),
+                "Mallory shows you where the good biscuits are, and then she rests.".into(),
+                format!("Version 0.{} is final. Somewhere, a great-niece opens a letter.", self.version),
+            ],
+        };
+        self.mode = Mode::Ended(ending, lines);
     }
 
     // --- dying -------------------------------------------------------------

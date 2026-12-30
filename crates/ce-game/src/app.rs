@@ -5,7 +5,8 @@ use std::sync::Arc;
 use ce_core::content::Content;
 use ce_core::heap::{Addr, Slot};
 use ce_core::leak::Pos;
-use ce_core::world::{Dir, GameEvent, Intent, Mode, World, slot_name};
+use ce_core::world::{Dir, Ending, GameEvent, Intent, MenuKind, Mode, World, slot_name};
+use ce_synth::Effect;
 
 use crate::save::Slot as SaveSlot;
 
@@ -67,6 +68,12 @@ pub struct App {
     pub spoke_at: u32,
     volume: u8,
     muted: bool,
+    /// Reduced flashing.
+    pub calm: bool,
+    /// For the audio thread to pick up.
+    pub sound: Option<Effect>,
+    /// Whoever signed the will in an earlier game.
+    pub predecessor: Option<String>,
 }
 
 const FLASH_FRAMES: u8 = 24; // about 800 ms at 33 ms a frame
@@ -97,11 +104,18 @@ impl App {
             spoke_at: 0,
             volume: 7,
             muted: false,
+            calm: false,
+            sound: None,
+            predecessor: None,
         }
     }
 
     pub fn with_save(mut self, save: Option<SaveSlot>) -> Self {
         self.can_continue = save.as_ref().is_some_and(SaveSlot::exists);
+        self.predecessor = save.as_ref().and_then(SaveSlot::read_legacy);
+        if let Some(who) = &self.predecessor {
+            self.log.push(format!(" > The deceased, this time, is {who}."));
+        }
         self.save = save;
         self
     }
@@ -115,8 +129,21 @@ impl App {
 
     fn autosave(&mut self) {
         let Some(save) = &self.save else { return };
-        if self.world.mode == Mode::Escheat {
+        if self.world.mode.is_over() {
             save.retire();
+            if let Mode::Ended(Ending::Inherit, _) = self.world.mode {
+                let w = &self.world;
+                let stat = |s| w.estate.effective(w.hero, s);
+                save.write_legacy(&format!(
+                    "Heir {} v0.{} (ATK {}, DEF {}, WIT {}, LUCK {})",
+                    w.heir,
+                    w.version,
+                    stat(Slot::Atk),
+                    stat(Slot::Def),
+                    stat(Slot::Wit),
+                    stat(Slot::Luck)
+                ));
+            }
         } else if let Err(e) = save.write(&self.world) {
             self.log.push(format!(" - Could not save: {e}"));
         }
@@ -144,8 +171,21 @@ impl App {
         self.fresh = self.log.len();
         self.changed = None;
         (self.beam, self.speech, self.foe_hurt, self.hero_hurt) = (None, None, None, None);
-        let before = (self.world.zone, self.world.heir, self.world.mode == Mode::Escheat);
+        let before = (self.world.zone, self.world.heir, self.world.mode.is_over());
+        let health = |w: &World| w.estate.effective(w.hero, Slot::Hp);
+        let (hp, version, goose) =
+            (health(&self.world), self.world.version, self.world.content.actor("goose"));
+        let mut sound = None;
         for event in self.world.step(intent) {
+            sound = sound.max(match &event {
+                GameEvent::Refused(_) => Some(Effect::Denied),
+                GameEvent::Speak(who, _) if Some(*who) == goose => Some(Effect::Honk),
+                GameEvent::Speak(..) => Some(Effect::Page),
+                GameEvent::Leaked(..) => Some(Effect::Leak),
+                GameEvent::Hit { hero: true, .. } => Some(Effect::Hurt),
+                GameEvent::Hit { .. } => Some(Effect::Hit),
+                GameEvent::Say(_) | GameEvent::Alert(_) => None,
+            });
             match event {
                 GameEvent::Say(s) => self.log.push(format!(" > {s}")),
                 GameEvent::Alert(s) => self.log.push(format!(" ! {s}")),
@@ -166,7 +206,17 @@ impl App {
                 }
             }
         }
-        if before != (self.world.zone, self.world.heir, self.world.mode == Mode::Escheat) {
+        let dead = self.world.mode == Mode::Escheat
+            || matches!(&self.world.mode, Mode::Menu(m) if m.kind == MenuKind::Probate);
+        if dead {
+            sound = Some(Effect::Death);
+        } else if self.world.version > version {
+            sound = Some(Effect::LevelUp);
+        } else if self.world.heir == before.1 && health(&self.world) > hp {
+            sound = sound.max(Some(Effect::Heal));
+        }
+        self.sound = sound.or(self.sound);
+        if before != (self.world.zone, self.world.heir, self.world.mode.is_over()) {
             self.autosave();
         }
     }
@@ -181,9 +231,11 @@ impl App {
             return 0;
         }
         match &self.world.mode {
-            Mode::Combat(f) if self.world.def(f.foes[0]).is_some_and(|d| d.boss) => 5,
-            Mode::Combat(_) => 4,
-            Mode::Escheat => 0,
+            Mode::Combat(f) if self.world.def(f.foes[0]).is_some_and(|d| d.boss) => 8,
+            Mode::Combat(_) => 7,
+            Mode::Menu(m) if m.kind == MenuKind::Probate => 9,
+            Mode::Escheat => 9,
+            Mode::Ended(..) => 10,
             _ => 1 + self.world.zone,
         }
     }
@@ -200,13 +252,22 @@ impl App {
             Key::Char('m') => self.muted = !self.muted,
             Key::Char('-') => self.volume = self.volume.saturating_sub(1),
             Key::Char('+') => (self.volume, self.muted) = ((self.volume + 1).min(10), false),
+            Key::Char('r') => {
+                self.calm = !self.calm;
+                let state = if self.calm { "on" } else { "off" };
+                return self.remark(format!("Reduced flashing: {state}"));
+            }
             _ => return self.game_key(key),
         }
         let level = if self.muted { "muted".into() } else { format!("{}/10", self.volume) };
-        self.notice = format!("Music: {level}");
+        self.remark(format!("Music: {level}"));
+    }
+
+    fn remark(&mut self, text: String) {
         if !matches!(self.screen, Screen::Title) {
-            self.log.push(format!(" - Music: {level}"));
+            self.log.push(format!(" - {text}"));
         }
+        self.notice = text;
     }
 
     fn game_key(&mut self, key: Key) {
@@ -313,7 +374,7 @@ impl App {
                 Key::Esc => Intent::Cancel,
                 _ => return,
             },
-            Mode::Escheat => return self.done = matches!(key, Key::Char('q') | Key::Esc),
+            Mode::Escheat | Mode::Ended(..) => return self.done = matches!(key, Key::Char('q') | Key::Esc),
         };
         self.act(intent);
     }
@@ -336,7 +397,7 @@ impl App {
                 }
                 Mode::Combat(_) => " choose an action   Tab memory  F1 help".into(),
                 Mode::Menu(_) => " press a number   Esc leave (where leaving is permitted)".into(),
-                Mode::Escheat => " q quit".into(),
+                Mode::Escheat | Mode::Ended(..) => " q quit".into(),
             },
         }
     }

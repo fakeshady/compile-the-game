@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use ce_core::combat::Fight;
 use ce_core::content::{ItemDef, MAP_H, MAP_W, Thing};
 use ce_core::heap::{Addr, BLOCKS, ROM_BASE, Slot};
-use ce_core::world::{Kind, MAX_HEIRS, Mode, slot_name};
+use ce_core::world::{Ending, Kind, MAX_HEIRS, Mode, slot_name};
 
 use crate::app::{App, Screen};
 use crate::canvas::{Canvas, H, Light, W, lit, mix, shade};
@@ -16,6 +16,8 @@ const TILE: i32 = 16;
 const VIEW_W: i32 = 440;
 const VIEW_H: i32 = 240;
 const COLS: usize = 78;
+/// Its shelves are headstones.
+const CEMETERY: usize = 3;
 
 const INK: u32 = 0x120e18;
 const FACE: u32 = 0x241c2e;
@@ -69,6 +71,27 @@ fn mood(zone: usize) -> Mood {
             ambient: Light(0.44, 0.48, 0.70),
             lamp: Light(1.0, 0.74, 0.40),
         },
+        // Wet grass and hedges.
+        3 => Mood {
+            floor: 0x5c8850,
+            wall: 0x4a7040,
+            ambient: Light(0.42, 0.46, 0.66),
+            lamp: Light(0.85, 0.80, 0.52),
+        },
+        // A green screen that nobody dares turn off.
+        4 => Mood {
+            floor: 0x5c6c64,
+            wall: 0x587068,
+            ambient: Light(0.24, 0.40, 0.30),
+            lamp: Light(0.38, 1.05, 0.46),
+        },
+        // Nothing, well lit.
+        5 => Mood {
+            floor: 0x3c3854,
+            wall: 0x54507a,
+            ambient: Light(0.46, 0.42, 0.62),
+            lamp: Light(0.80, 0.60, 1.05),
+        },
         // Mortuary tile.
         _ => Mood {
             floor: 0x74a09a,
@@ -100,6 +123,43 @@ fn floor_texel(zone: usize, base: u32, x: i32, y: i32) -> u32 {
                 shade(base, top * grain(shifted.div_euclid(10), row, 0.34))
             }
         }
+        3 => {
+            let blade = noise(x, y.div_euclid(3)) % 11 == 0;
+            let patch = grain(x.div_euclid(9), y.div_euclid(7), 0.16) * grain(x, y, 0.10);
+            shade(base, if blade { 1.3 } else { patch })
+        }
+        4 => {
+            // Raised floor: big panels, a vent here and there.
+            let (px, py) = (x.rem_euclid(24), y.rem_euclid(24));
+            let vent = noise(x.div_euclid(24), y.div_euclid(24)) % 5 == 0;
+            let slot = vent && (5..19).contains(&px) && (5..19).contains(&py) && py % 3 == 0;
+            let edge = px == 0 || py == 0;
+            shade(
+                base,
+                if slot {
+                    0.3
+                } else if edge {
+                    0.55
+                } else {
+                    grain(x / 2, y, 0.08)
+                },
+            )
+        }
+        5 => {
+            // Bare ground, with the odd bit that never got written.
+            let bit = noise(x.div_euclid(3), y.div_euclid(3)) % 97 == 0;
+            let line = x.rem_euclid(32) == 0 || y.rem_euclid(32) == 0;
+            shade(
+                base,
+                if bit {
+                    2.0
+                } else if line {
+                    1.35
+                } else {
+                    grain(x / 3, y / 3, 0.08)
+                },
+            )
+        }
         _ => {
             let (tx, ty) = (x.div_euclid(16), y.div_euclid(16));
             if x.rem_euclid(16) == 0 || y.rem_euclid(16) == 0 {
@@ -109,6 +169,17 @@ fn floor_texel(zone: usize, base: u32, x: i32, y: i32) -> u32 {
                 shade(base, check * grain(tx, ty, 0.12) * grain(x / 2, y / 2, 0.06))
             }
         }
+    }
+}
+
+fn wall_texel(zone: usize, base: u32, x: i32, y: i32) -> u32 {
+    match zone {
+        // Hedge.
+        3 => {
+            let leaf = noise(x.div_euclid(2), y.div_euclid(2)) % 7;
+            shade(base, if leaf == 0 { 1.45 } else { grain(x.div_euclid(3), y.div_euclid(3), 0.7) })
+        }
+        _ => brick_texel(base, x, y),
     }
 }
 
@@ -167,6 +238,9 @@ impl View {
             Screen::Help => return self.help(),
             Screen::Memory { cursor } => return self.memory(app, cursor),
             _ => {}
+        }
+        if let Mode::Ended(ending, lines) = &app.world.mode {
+            return self.epilogue(app, *ending, lines);
         }
         if let Mode::Combat(fight) = &app.world.mode {
             self.combat(app, fight);
@@ -249,11 +323,20 @@ impl View {
         for &p in &zone.lights {
             stand("lamp", float(p), 0, true);
         }
+        if w.zone == CEMETERY {
+            for y in 0..MAP_H as i16 {
+                for x in (cam / TILE) as i16..=((cam + VIEW_W) / TILE) as i16 {
+                    if w.content.terrain(w.zone, (x, y)) == '=' {
+                        stand("tomb", float((x, y)), 0, true);
+                    }
+                }
+            }
+        }
         for (&glyph, thing) in &zone.things {
             let Some(p) = w.content.find(w.zone, glyph) else { continue };
             match thing {
                 Thing::Sign(_) => stand("sign", float(p), 0, true),
-                Thing::Exit(..) => stand("exit", float(p), 0, false),
+                Thing::Exit(..) | Thing::Gate(..) => stand("exit", float(p), 0, false),
                 _ => {}
             }
         }
@@ -303,7 +386,7 @@ impl View {
                 let (x, y) = (tx * TILE + px, ty * TILE + py);
                 let mut c = match here {
                     '#' if face && py < 4 => shade(m.wall, if py == 3 { 0.4 } else { 1.05 }),
-                    '#' if face => brick_texel(m.wall, x, y + 1),
+                    '#' if face => wall_texel(w.zone, m.wall, x, y + 1),
                     '#' if edge => shade(m.wall, 0.50 * grain(x / 2, y / 2, 0.12)),
                     '#' => INK,
                     '~' => {
@@ -319,7 +402,7 @@ impl View {
                     // A doorway: frame at the sides, mat in the middle.
                     '+' if !(2..=13).contains(&px) => 0x6a3e28,
                     '+' => shade(0xb87840, if py % 5 == 4 { 0.6 } else { grain(x / 4, y / 5, 0.15) }),
-                    '=' if (3..12).contains(&py) => {
+                    '=' if w.zone != CEMETERY && (3..12).contains(&py) => {
                         shade(0x9a5a38, [1.25, 1.0, 1.0, 0.6, 0.95, 0.9, 0.55, 0.5, 0.45][(py - 3) as usize])
                     }
                     _ => floor_texel(w.zone, m.floor, x, y),
@@ -401,7 +484,7 @@ impl View {
             let value = w.estate.heap.stat(w.hero, slot).map_or("SEGV".into(), |v| v.to_string());
             let owner = w.owner_name(cell);
             let changed = app.changed == Some(slot);
-            if changed && app.flash > 0 && app.flash % 8 < 5 {
+            if changed && app.flash > 0 && (app.calm || app.flash % 8 < 5) {
                 c.fill(x - 3, y - 2, 190, 12, 0x6a2c5a);
             }
             let color = if owner == "you" { PLAIN } else { LEAK };
@@ -442,13 +525,13 @@ impl View {
         let m = mood(w.zone);
         let struck = app.foe_hurt.is_some() && app.impact > 8;
         let hurt = app.hero_hurt.is_some() && app.impact > 0 && app.impact <= 8;
-        let quake = if hurt { (app.impact as i32 % 3 - 1) * 3 } else { 0 };
+        let quake = if hurt && !app.calm { (app.impact as i32 % 3 - 1) * 3 } else { 0 };
         const HORIZON: i32 = 122;
         self.canvas.clip(0, 0, VIEW_W, VIEW_H);
         for y in 0..VIEW_H {
             for x in 0..VIEW_W {
                 let c = if y < HORIZON {
-                    brick_texel(m.wall, (x + quake) / 3, y / 3)
+                    wall_texel(w.zone, m.wall, (x + quake) / 3, y / 3)
                 } else {
                     // Fake perspective: the floor spreads out as it comes nearer.
                     let depth = 34.0 / (y - HORIZON + 14) as f32;
@@ -466,21 +549,15 @@ impl View {
         let def = w.def(foe);
         let id = def.map_or("", |d| d.id.as_str());
         let bob = i32::from(app.frame % 50 < 25) * 2;
+        let whiten = struck && !app.calm && app.impact % 4 < 2;
         // The other copies wait behind.
         for n in 1..f.foes.len() as i32 {
             let back = Light(0.5, 0.42, 0.6);
-            self.canvas.sprite(236 + n * 44, 40 + bob, self.sheet.get(id), 4, back, struck);
+            self.canvas.sprite(236 + n * 44, 40 + bob, self.sheet.get(id), 4, back, whiten);
         }
         self.canvas.shadow(298, 160, 46, 8);
         let shove = if struck { (app.impact as i32 % 4 - 1) * 4 } else { 0 };
-        self.canvas.sprite(
-            250 + shove,
-            62 + bob,
-            self.sheet.get(id),
-            6,
-            Light::FULL,
-            struck && app.impact % 4 < 2,
-        );
+        self.canvas.sprite(250 + shove, 62 + bob, self.sheet.get(id), 6, Light::FULL, whiten);
         self.canvas.shadow(92, 196, 34, 7);
         let lean = if struck { 14 } else { 0 };
         self.canvas.sprite(
@@ -489,7 +566,7 @@ impl View {
             self.sheet.get("hero"),
             5,
             Light(0.95, 0.9, 0.95),
-            hurt,
+            hurt && !app.calm,
         );
 
         let c = &mut self.canvas;
@@ -497,6 +574,11 @@ impl View {
         let numbers = if f.peeked { format!("{hp}/{max}") } else { "??".into() };
         c.label(226, 10, def.map_or("", |d| &d.name), PLAIN);
         c.bar(226, 21, 200, (hp, max), &numbers, hp_color(hp, max));
+        if let Some(slot) = f.notice.filter(|_| f.loan.is_none() || app.frame % 120 < 80) {
+            c.label(226, 49, &format!("Borrows next: {}", slot_name(slot)), LEAK);
+        } else if let Some((slot, _)) = f.loan {
+            c.label(226, 49, &format!("Holding your {}", slot_name(slot)), LEAK);
+        }
         if let Some(intent) = w.foe_intent(f) {
             c.label(226, 37, &format!("Next: {intent}"), WARN);
         }
@@ -717,7 +799,8 @@ impl View {
             c.text_scaled(x, y, text, if scale == 4 { 0xee6a5c } else { 0xfad160 }, scale);
         }
         c.label(62, 118, "error[E0106]: missing lifetime specifier", 0xf0a090);
-        c.label(62, 140, "Your great-aunt has died. You are next in the list.", PLAIN);
+        let dead = app.predecessor.as_deref().unwrap_or("Your great-aunt");
+        c.label(62, 140, &format!("{dead} has died. You are next."), PLAIN);
         let lines: &[&str] = if app.can_continue {
             &["c  continue with the inheritance", "n  new game (replaces the saved one)", "q  decline it"]
         } else {
@@ -726,10 +809,48 @@ impl View {
         for (y, line) in (166..).step_by(14).zip(lines) {
             c.label(62, y, line, if y == 166 { WARN } else { PLAIN });
         }
-        c.label(8, H - 14, "- + volume   m mute", DIM);
+        c.label(8, H - 14, "- + volume   m mute   r reduced flashing", DIM);
         if !app.notice.is_empty() {
             c.label(8, H - 30, &app.notice, WARN);
         }
+    }
+
+    fn epilogue(&mut self, app: &App, ending: Ending, lines: &[String]) {
+        let c = &mut self.canvas;
+        let (title, sky, ground, cast) = match ending {
+            Ending::Free => ("FREE", (0x2a3a6c, 0xf0b080), 0x4c7850, "hero goose"),
+            Ending::Leak => (
+                "mem::forget",
+                (0x1c1030, 0x8a3a78),
+                0x4a3a58,
+                "baker orphan hero goose mallory cousin notary",
+            ),
+            Ending::Inherit => ("INHERITED", (0x1c1828, 0x6a4a3a), 0x5a3a28, "executor hero mallory"),
+        };
+        for y in 0..H {
+            c.fill(0, y, W, 1, mix(sky.0, sky.1, y as f32 / 320.0));
+        }
+        for x in 0..W {
+            c.fill(x, 318, 1, H - 318, shade(ground, grain(x / 3, 1, 0.3)));
+        }
+        let cast: Vec<&str> = cast.split(' ').collect();
+        let left = W - 24 - cast.len() as i32 * 38;
+        for (n, name) in (0..).zip(&cast) {
+            let bob = i32::from((app.frame as i32 / 16 + n) % 4 == 0);
+            c.shadow(left + n * 38 + 16, 321, 12, 3);
+            c.sprite(left + n * 38, 290 - bob, self.sheet.get(name), 2, Light::FULL, false);
+        }
+        c.text_scaled(26, 18, title, INK, 3);
+        c.text_scaled(24, 16, title, WARN, 3);
+        let mut y = 52;
+        for line in lines {
+            for part in wrap(line, 72) {
+                c.label(24, y, &part, PLAIN);
+                y += 11;
+            }
+            y += if lines.len() > 8 { 3 } else { 12 };
+        }
+        c.label(24, H - 16, "q  close the estate", PLAIN);
     }
 
     fn help(&mut self) {
@@ -753,7 +874,7 @@ impl View {
             "The Notary, in Heapsborough, can put a pointer back.",
             "",
             "arrows or hjkl move    e talk    . wait    i bag    Tab memory",
-            "- + volume    m mute    Esc quit (this saves)",
+            "- + volume    m mute    r reduced flashing    Esc quit (this saves)",
         ];
         for (y, line) in (50..).step_by(16).zip(lines) {
             c.text(24, y, line, PLAIN);

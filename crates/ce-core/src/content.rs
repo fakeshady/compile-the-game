@@ -47,6 +47,8 @@ pub struct Talk {
     pub shares_hp: String,
     pub hp_low: String,
     pub hero_leaky: String,
+    /// For the Free ending. Played straight.
+    pub goodbye: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -68,6 +70,23 @@ pub enum Trick {
     DefendAlternate,
     /// +1 damage for every round the fight has lasted.
     Escalate,
+    /// Opens by drifting the hero's LUCK.
+    DriftLuck,
+    /// Acts zero, one or two times a round.
+    Race,
+    /// Warns three times, then hits for triple.
+    Warn,
+    CritProof,
+    /// Off by one: damages the cell after HP, which is MAXHP.
+    HitsMaxHp,
+    /// Nulls one unpinned slot, once, at half health.
+    NullAtHalf,
+    /// Takes one of the hero's pointers for a round at a time.
+    Borrow,
+    /// Spends two rounds resolving symbols, then hits very hard.
+    Windup,
+    /// Every third round, zeroes a cell that nobody else keeps alive.
+    Collect,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -141,6 +160,8 @@ pub enum Thing {
     Sign(String),
     /// Destination zone, and the glyph to arrive on.
     Exit(usize, char),
+    /// An exit that opens once these bosses are dead, and what it says until then.
+    Gate(usize, char, Vec<String>, String),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -258,6 +279,7 @@ impl Content {
                     &t.shares_hp,
                     &t.hp_low,
                     &t.hero_leaky,
+                    &t.goodbye,
                 ];
                 if t.lines.len() < 3 {
                     bad.push(format!("{}: needs a default line and two story lines", a.id));
@@ -322,6 +344,13 @@ impl Content {
                 Thing::Item(id) => self.item(id).is_some(),
                 Thing::Sign(s) => s.len() <= MAX_LINE && s.is_ascii(),
                 Thing::Exit(to, at) => self.find(*to, *at).is_some(),
+                Thing::Gate(to, at, bosses, s) => {
+                    let real = |id: &String| self.actor(id).is_some_and(|n| self.actors[n].boss);
+                    self.find(*to, *at).is_some()
+                        && bosses.iter().all(real)
+                        && s.len() <= MAX_LINE
+                        && s.is_ascii()
+                }
             };
             if !known {
                 bad.push(format!("{}: '{glyph}' is broken: {thing:?}", zone.map));

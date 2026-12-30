@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use ce_core::content::{Content, ItemDef};
 use ce_core::heap::{Addr, Slot};
-use ce_core::world::{Dir, GameEvent, Intent, MenuKind, Mode, World};
+use ce_core::world::{Dir, Ending, GameEvent, Intent, MenuKind, Mode, World};
 
 fn content() -> Arc<Content> {
     let maps = [
         ("reading_room", include_str!("../../ce-game/assets/maps/reading_room.map")),
         ("the_stack", include_str!("../../ce-game/assets/maps/the_stack.map")),
         ("heapsborough", include_str!("../../ce-game/assets/maps/heapsborough.map")),
+        ("cemetery", include_str!("../../ce-game/assets/maps/cemetery.map")),
+        ("basement", include_str!("../../ce-game/assets/maps/basement.map")),
+        ("devnull", include_str!("../../ce-game/assets/maps/devnull.map")),
     ];
     let loaded = Content::load(
         include_str!("../../ce-game/assets/content/actors.ron"),
@@ -364,20 +367,35 @@ fn fights_are_neither_free_nor_hopeless() {
     assert!(win_rate("undertaker", 18) >= 60, "the goose should be worth it");
 }
 
-/// Walks somewhere, fighting whatever objects and drinking when hurt.
+/// What a sensible player does in a fight: steal an absurd ATK, otherwise attack.
+fn fight_on(w: &mut World) {
+    let Mode::Combat(f) = &w.mode else { return };
+    let (foe, cycles) = (f.acting(), f.cycles);
+    let theirs = w.estate.effective(foe, Slot::Atk);
+    let pinned = w.estate.heap.is_pinned(foe, Slot::Atk).unwrap();
+    let steal = theirs > 25 && theirs > w.estate.effective(w.hero, Slot::Atk) && !pinned;
+    w.step(if steal && cycles >= w.swap_cost() { Intent::Swap(Slot::Atk) } else { Intent::Attack });
+}
+
+/// Walks somewhere, fighting whatever objects and drinking when hurt. Stops at the target,
+/// in another zone, or when the game is over.
 fn journey(w: &mut World, to: (i16, i16), fountain: Option<(i16, i16)>) {
     let zone = w.zone;
-    for _ in 0..400 {
+    for _ in 0..600 {
         match &w.mode {
-            Mode::Combat(_) => {
-                w.step(Intent::Attack);
+            Mode::Combat(_) => fight_on(w),
+            Mode::Menu(m) if matches!(m.kind, MenuKind::Ending(_)) => return,
+            Mode::Menu(m) if m.kind == MenuKind::LevelUp => {
+                w.step(Intent::Choose(0));
             }
             Mode::Menu(_) => {
                 w.step(Intent::Choose(1)); // ATK, at probate
             }
+            Mode::Escheat | Mode::Ended(..) => return,
             Mode::Explore if w.pos == to || w.zone != zone => return,
             Mode::Explore => {
-                let thirsty = w.estate.effective(w.hero, Slot::Hp) < 20;
+                let thirsty =
+                    w.estate.effective(w.hero, Slot::Hp) * 3 < w.estate.effective(w.hero, Slot::MaxHp) * 2;
                 match fountain.filter(|_| thirsty) {
                     Some((x, y)) if w.pos == (x, y) => {
                         w.step(Intent::Move(Dir::Down));
@@ -386,36 +404,238 @@ fn journey(w: &mut World, to: (i16, i16), fountain: Option<(i16, i16)>) {
                     None => walk_to(w, to),
                 }
             }
-            Mode::Escheat => panic!("the bot ran out of heirs"),
         }
     }
-    panic!("never reached {to:?} in zone {zone}");
+    panic!("never reached {to:?} in zone {zone}: at {:?}", w.pos);
+}
+
+const POND: (i16, i16) = (21, 5);
+const STAIRS: (i16, i16) = (30, 1);
+
+/// Goose, ring, town, Undertaker. Returns false if the bot ran out of heirs.
+fn to_the_undertakers_grave(w: &mut World) -> bool {
+    meet(w, "goose");
+    journey(w, RING, None);
+    journey(w, (40, 12), None);
+    assert_eq!(w.zone, 1);
+    journey(w, (43, 7), Some(POND));
+    assert_eq!(w.zone, 2);
+    journey(w, (STAIRS.0, STAIRS.1 + 1), Some((22, 9)));
+    w.facts.contains("undertaker")
 }
 
 #[test]
 fn a_bot_can_get_from_the_title_to_a_dead_undertaker() {
     for seed in 0..10 {
         let mut w = world(seed);
-        meet(&mut w, "goose");
-        journey(&mut w, RING, None);
-        journey(&mut w, (40, 12), None);
-        assert_eq!(w.zone, 1);
-        journey(&mut w, (43, 7), Some((21, 5)));
-        assert_eq!(w.zone, 2);
-        let boss = addr(&w, "undertaker");
-        for _ in 0..7 {
-            if !w.estate.is_living(boss) {
-                break;
-            }
-            journey(&mut w, (22, 4), Some((22, 9)));
-            w.step(Intent::Move(Dir::Up));
-            w.step(Intent::Move(Dir::Up));
-            while matches!(w.mode, Mode::Combat(_)) {
-                w.step(Intent::Attack);
+        assert!(to_the_undertakers_grave(&mut w), "seed {seed}: the Undertaker won");
+        assert_eq!(w.zone, 2, "the stairs are chained until the Borrow Checker is dead too");
+    }
+}
+
+/// The whole game, played by something with no imagination.
+#[test]
+fn a_bot_can_finish_the_game() {
+    let mut heirs = Vec::new();
+    let mut deaths = std::collections::BTreeMap::<&str, u32>::new();
+    for seed in 0..40 {
+        let mut w = world(seed);
+        let mut reached = "the Stack";
+        // Zone, where to go, where to drink on the way.
+        let plan = [
+            (2, (3, 13), Some((22, 9)), "the town"),
+            (1, (44, 8), Some(POND), "the Cemetery"),
+            (3, (42, 13), Some((21, 11)), "the dentures"),
+            (3, (1, 8), Some((21, 11)), "the town again"),
+            (1, (43, 7), Some(POND), "the Stack again"),
+            (2, STAIRS, Some((22, 9)), "the Basement"),
+            (4, (40, 13), Some((32, 4)), "/dev/null"),
+            (5, (41, 7), Some((9, 9)), "the end"),
+        ];
+        let alive = to_the_undertakers_grave(&mut w);
+        *deaths.entry(reached).or_default() += u32::from(w.heir) - 1;
+        if alive {
+            for (zone, to, fountain, name) in plan {
+                if w.mode.is_over() {
+                    break;
+                }
+                assert_eq!(w.zone, zone, "seed {seed}: on the way to {name}");
+                let before = w.heir;
+                journey(&mut w, to, fountain);
+                *deaths.entry(name).or_default() +=
+                    u32::from(w.heir - before) + u32::from(w.mode == Mode::Escheat);
+                reached = name;
             }
         }
-        assert!(!w.estate.is_living(boss), "seed {seed}: the Undertaker won");
-        assert!(matches!(&w.mode, Mode::Menu(m) if m.kind == MenuKind::LevelUp));
-        println!("seed {seed}: boss beaten by heir {}", w.heir);
+        if let Mode::Menu(m) = &w.mode {
+            assert!(matches!(m.kind, MenuKind::Ending(_)), "seed {seed}: {m:?}");
+            heirs.push(w.heir);
+        } else {
+            assert_eq!(w.mode, Mode::Escheat, "seed {seed} is stuck after {reached}");
+        }
     }
+    println!("deaths on the way to: {deaths:?}");
+    println!("{} of 40 finished, using heirs {heirs:?}", heirs.len());
+    assert!(heirs.len() >= 10, "only {} of 40 finished", heirs.len());
+}
+
+fn set(w: &mut World, a: Addr, s: Slot, v: i16) {
+    w.estate.heap.set_stat(a, s, v).unwrap();
+}
+
+fn fight(w: &World) -> &ce_core::combat::Fight {
+    let Mode::Combat(f) = &w.mode else { panic!("not fighting: {:?}", w.mode) };
+    f
+}
+
+#[test]
+fn the_borrow_checker_borrows_and_returns_and_respects_pins() {
+    let mut w = world(4);
+    let hero = w.hero;
+    set(&mut w, hero, Slot::MaxHp, 900);
+    set(&mut w, hero, Slot::Hp, 900);
+    let home: Vec<_> = Slot::ALL.map(|s| w.estate.heap.ptr(w.hero, s).unwrap()).to_vec();
+    duel(&mut w, "borrow_checker");
+    let wanted = fight(&w).notice.unwrap();
+    w.step(Intent::Defend);
+    assert_eq!(fight(&w).loan.unwrap().0, wanted);
+    assert_eq!(w.estate.effective(w.hero, wanted), 0);
+    let refused = w.step(Intent::Swap(wanted));
+    assert!(matches!(refused[..], [GameEvent::Refused(_)]));
+    let next = fight(&w).notice.unwrap();
+    if next != wanted {
+        w.step(Intent::Pin(next));
+        assert!(fight(&w).loan.is_none(), "a pinned slot was borrowed");
+    }
+    let foe = fight(&w).foes[0];
+    set(&mut w, foe, Slot::Hp, 1);
+    set(&mut w, foe, Slot::Def, 0);
+    w.step(Intent::Attack);
+    assert!(w.facts.contains("borrow_checker"));
+    let after: Vec<_> = Slot::ALL.map(|s| w.estate.heap.ptr(w.hero, s).unwrap()).to_vec();
+    assert_eq!(home, after, "every pointer came back");
+}
+
+#[test]
+fn the_linker_is_beaten_by_taking_its_attack() {
+    let mut w = world(2);
+    let foe = duel(&mut w, "linker");
+    w.step(Intent::Peek);
+    assert!(matches!(w.step(Intent::Swap(Slot::Def))[..], [GameEvent::Refused(_)]));
+    w.step(Intent::Defend);
+    w.step(Intent::Swap(Slot::Atk));
+    assert_eq!(stat(&w, w.hero, Slot::Atk), 40);
+    assert_eq!(stat(&w, foe, Slot::Atk), 6);
+    assert_eq!(stat(&w, w.hero, Slot::Hp), 30, "peeking first is still in time");
+}
+
+/// Runs the Collector's first sweep and returns ATK, DEF, WIT, LUCK.
+fn swept(w: &mut World) -> [i16; 4] {
+    let hero = w.hero;
+    set(w, hero, Slot::MaxHp, 900);
+    set(w, hero, Slot::Hp, 900);
+    let foe = addr(w, "garbage_collector");
+    let e = w.entities.iter_mut().find(|e| e.addr == foe).unwrap();
+    (e.zone, e.pos) = (0, (w.pos.0 + 1, w.pos.1));
+    w.step(Intent::Move(Dir::Right));
+    for _ in 0..3 {
+        w.step(Intent::Defend);
+    }
+    [Slot::Atk, Slot::Def, Slot::Wit, Slot::Luck].map(|s| w.estate.effective(w.hero, s))
+}
+
+#[test]
+fn the_collector_only_takes_what_nobody_else_needs() {
+    assert_eq!(swept(&mut world(1)), [0, 2, 5, 5], "alone, you lose the lowest cell first");
+    let mut w = world(1);
+    let bess = addr(&w, "baker");
+    for s in [Slot::Atk, Slot::Def, Slot::Wit, Slot::Luck] {
+        w.estate.heap.swap_ptr(w.hero, bess, s).unwrap();
+    }
+    assert_eq!(swept(&mut w), [3, 1, 8, 30], "tangled with Bess, you lose nothing");
+}
+
+#[test]
+fn mallory_helps_exactly_once() {
+    for met in [true, false] {
+        let mut w = world(1);
+        if met {
+            w.facts.insert("mallory".into());
+        }
+        let foe = duel(&mut w, "garbage_collector");
+        set(&mut w, foe, Slot::Atk, 99);
+        w.step(Intent::Attack);
+        assert_eq!(matches!(w.mode, Mode::Combat(_)), met);
+        if met {
+            assert_eq!(stat(&w, w.hero, Slot::Hp), 15);
+            w.step(Intent::Attack);
+            assert!(matches!(&w.mode, Mode::Menu(m) if m.kind == MenuKind::Probate));
+        }
+    }
+}
+
+#[test]
+fn endings_depend_on_leaks_and_can_all_be_reached() {
+    for (leaks, expected) in [
+        (0, vec![Ending::Free, Ending::Inherit]),
+        (1, vec![Ending::Free]),
+        (3, vec![Ending::Free, Ending::Leak]),
+    ] {
+        for (n, &ending) in expected.iter().enumerate() {
+            let mut w = world(1);
+            let goose = addr(&w, "goose");
+            for s in [Slot::Atk, Slot::Def, Slot::Wit].into_iter().take(leaks) {
+                w.estate.heap.swap_ptr(w.hero, goose, s).unwrap();
+            }
+            let foe = addr(&w, "garbage_collector");
+            let e = w.entities.iter_mut().find(|e| e.addr == foe).unwrap();
+            (e.zone, e.pos) = (0, (w.pos.0 + 1, w.pos.1));
+            set(&mut w, foe, Slot::Hp, 1);
+            set(&mut w, foe, Slot::Def, 0);
+            set(&mut w, foe, Slot::Wit, 0);
+            w.step(Intent::Move(Dir::Right));
+            w.step(Intent::Attack);
+            let Mode::Menu(m) = &w.mode else { panic!("{:?}", w.mode) };
+            assert_eq!(m.kind, MenuKind::Ending(expected.clone()));
+            w.step(Intent::Choose(n));
+            let Mode::Ended(got, lines) = &w.mode else { panic!("{:?}", w.mode) };
+            assert_eq!(*got, ending);
+            if ending == Ending::Free {
+                assert_eq!(lines.len(), 12, "eleven goodbyes and a total: {lines:#?}");
+                assert!(w.estate.heap.bytes()[0x100..0xF00].iter().all(|&b| b == 0));
+            }
+            w.state_hash();
+            assert!(matches!(w.step(Intent::Wait)[..], [GameEvent::Refused(_)]));
+        }
+    }
+}
+
+#[test]
+fn small_enemies_do_what_they_say() {
+    let mut w = world(1);
+    let luck = w.estate.heap.ptr(w.hero, Slot::Luck).unwrap();
+    duel(&mut w, "orphaned_package");
+    w.step(Intent::Defend);
+    assert_eq!(w.estate.heap.ptr(w.hero, Slot::Luck).unwrap().0, luck.0 + 2);
+
+    let mut w = world(1);
+    duel(&mut w, "deprecation_notice");
+    for _ in 0..3 {
+        w.step(Intent::Defend);
+    }
+    assert_eq!(stat(&w, w.hero, Slot::Hp), 30, "three warnings");
+    w.step(Intent::Defend);
+    assert!(stat(&w, w.hero, Slot::Hp) <= 21, "and then it means it");
+
+    let mut w = world(1);
+    duel(&mut w, "off_by_one_imp");
+    w.step(Intent::Defend);
+    let (hp, max) = (stat(&w, w.hero, Slot::Hp), stat(&w, w.hero, Slot::MaxHp));
+    assert!(max < 30 && hp == max);
+
+    let mut w = world(1);
+    let foe = duel(&mut w, "null_terminator");
+    set(&mut w, foe, Slot::Hp, 17);
+    w.step(Intent::Defend);
+    assert_eq!(w.estate.leak_count(w.hero), 1);
 }

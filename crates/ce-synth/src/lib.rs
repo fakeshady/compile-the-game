@@ -198,10 +198,17 @@ impl Iterator for Player {
 
     fn next(&mut self) -> Option<f32> {
         if self.tick == 0 {
-            let row = self.song.rows[self.row];
+            // Six leaks: every eighth row is off by one.
+            let slip = usize::from(self.corruption >= 6 && self.row % 8 == 7);
+            let row = self.song.rows[(self.row + slip) % self.song.rows.len()];
             let detune = 1.0 + 0.004 * self.corruption as f32;
             for v in 0..4 {
-                match row[self.column_for(v)] {
+                let mut cell = row[self.column_for(v)];
+                // Four leaks: the bass also reads pulse B's column, two octaves down.
+                if v == 2 && self.corruption >= 4 && matches!(cell, Cell::Hold) {
+                    cell = if let Cell::Note(hz) = row[1] { Cell::Note(hz / 4.0) } else { cell };
+                }
+                match cell {
                     Cell::Note(hz) => self.voices[v].trigger(if v == 1 { hz * detune } else { hz }),
                     Cell::Rest => self.voices[v].release(),
                     Cell::Hold => {}
@@ -211,6 +218,93 @@ impl Iterator for Player {
         }
         self.tick = (self.tick + 1) % self.song.samples_per_row;
         Some(self.voices.iter_mut().map(Voice::next_sample).sum::<f32>().clamp(-1.0, 1.0))
+    }
+}
+
+/// Sound effects, quietest news first. When several happen at once the last one listed wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effect {
+    Page,
+    Denied,
+    Heal,
+    Honk,
+    Hit,
+    Hurt,
+    Leak,
+    LevelUp,
+    Death,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 9] = [
+        Self::Page,
+        Self::Denied,
+        Self::Heal,
+        Self::Honk,
+        Self::Hit,
+        Self::Hurt,
+        Self::Leak,
+        Self::LevelUp,
+        Self::Death,
+    ];
+
+    /// Wave, then notes as (start Hz, end Hz, milliseconds). At most 400 ms in all.
+    fn score(self) -> (Wave, &'static [(f32, f32, u32)]) {
+        match self {
+            Self::Page => (Wave::Noise, &[(9000.0, 5000.0, 45)]),
+            Self::Denied => (Wave::Pulse(0.5), &[(150.0, 150.0, 60), (110.0, 110.0, 90)]),
+            Self::Heal => (Wave::Triangle, &[(523.0, 523.0, 70), (659.0, 659.0, 70), (784.0, 784.0, 120)]),
+            Self::Honk => (Wave::Pulse(0.25), &[(330.0, 290.0, 90), (300.0, 230.0, 160)]),
+            Self::Hit => (Wave::Noise, &[(12000.0, 2000.0, 110)]),
+            Self::Hurt => (Wave::Pulse(0.5), &[(240.0, 70.0, 180)]),
+            Self::Leak => (Wave::Pulse(0.25), &[(440.0, 880.0, 160), (880.0, 440.0, 200)]),
+            Self::LevelUp => (
+                Wave::Pulse(0.5),
+                &[(440.0, 440.0, 80), (554.0, 554.0, 80), (659.0, 659.0, 80), (880.0, 880.0, 160)],
+            ),
+            Self::Death => (Wave::Triangle, &[(330.0, 311.0, 130), (247.0, 233.0, 130), (165.0, 82.0, 140)]),
+        }
+    }
+}
+
+/// Plays one effect at a time, then silence.
+pub struct EffectPlayer {
+    voice: Voice,
+    notes: &'static [(f32, f32, u32)],
+    tick: u32,
+}
+
+impl Default for EffectPlayer {
+    fn default() -> Self {
+        Self { voice: Voice::new(Wave::Noise, 0.28, 3.0), notes: &[], tick: 0 }
+    }
+}
+
+impl EffectPlayer {
+    pub fn play(&mut self, effect: Effect) {
+        let (wave, notes) = effect.score();
+        self.voice = Voice::new(wave, 0.28, 3.0);
+        (self.notes, self.tick) = (notes, 0);
+    }
+
+    pub fn is_playing(&self) -> bool {
+        !self.notes.is_empty()
+    }
+
+    pub fn next_sample(&mut self) -> f32 {
+        let Some(&(from, to, ms)) = self.notes.first() else { return 0.0 };
+        let length = ms * SAMPLE_RATE / 1000;
+        if self.tick == 0 {
+            self.voice.trigger(from);
+        }
+        self.voice.hz = from + (to - from) * self.tick as f32 / length as f32;
+        self.tick += 1;
+        // Fade out the last few milliseconds, so notes do not click.
+        let fade = ((length - self.tick) as f32 / 200.0).min(1.0);
+        if self.tick >= length {
+            (self.notes, self.tick) = (&self.notes[1..], 0);
+        }
+        self.voice.next_sample() * fade
     }
 }
 
@@ -252,5 +346,21 @@ mod tests {
     #[test]
     fn errors_name_the_line() {
         assert!(Song::parse("bpm 120\nC-4 --- ---").err().unwrap().contains("line 2"));
+    }
+
+    #[test]
+    fn effects_are_short_audible_and_end_in_silence() {
+        for effect in Effect::ALL {
+            let mut p = EffectPlayer::default();
+            p.play(effect);
+            let (mut n, mut peak) = (0, 0f32);
+            while p.is_playing() {
+                peak = peak.max(p.next_sample().abs());
+                n += 1;
+            }
+            assert!(n <= SAMPLE_RATE * 4 / 10, "{effect:?} lasts {n} samples");
+            assert!((0.05..0.6).contains(&peak), "{effect:?} peaks at {peak}");
+            assert_eq!(p.next_sample(), 0.0);
+        }
     }
 }
