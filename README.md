@@ -4,13 +4,11 @@ A dark comedy RPG where your stats are memory addresses, and cursed relics swap 
 
 ## Play
 
-You need Rust. The game opens in its own window.
+**[Download the game](https://github.com/fakeshady/compile-the-game/releases/latest)** for 64-bit Windows 10 or 11: the installer, or a zip that needs no installing.
 
-```text
-cargo run --release -p ce-game
-```
+The game is not signed, so Windows may say "Windows protected your PC". If you trust it: More info, then Run anyway.
 
-Add `-- --mute` for silence, or `-- --seed 42` for a fixed game. Press `F1` in the game for help, `-` and `+` for volume, `m` to mute.
+Press `F1` in the game for help, `-` and `+` for volume, `m` to mute.
 
 | | Keyboard | Mouse |
 |---|---|---|
@@ -27,7 +25,7 @@ No music? Check that Windows itself is not muted. If the game cannot open a soun
 
 All six zones, eleven quests and four endings are playable. The game saves when you change zone, die or quit.
 
-## Give it to a friend
+## Build the download
 
 ```text
 powershell -ExecutionPolicy Bypass -File tools\package.ps1
@@ -41,6 +39,14 @@ This makes two files in `dist`. Send either one:
 Both need 64-bit Windows 10 or 11.
 
 ## For developers
+
+You need Rust. To build and play:
+
+```text
+cargo run --release -p ce-game
+```
+
+Add `-- --mute` for silence, or `-- --seed 42` for a fixed game.
 
 To see the game without opening a window:
 
