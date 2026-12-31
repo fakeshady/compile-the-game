@@ -1,8 +1,9 @@
 COMPILE ERROR: INHERITANCE
 A dark comedy RPG where your stats are memory addresses.
 
-Unzip the folder, then double-click "Compile Error Inheritance.exe".
-Nothing needs installing. It needs 64-bit Windows 10 or 11.
+If you used the installer, start the game from the Start menu.
+If you got the zip, unzip it and double-click "Compile Error Inheritance.exe".
+It needs 64-bit Windows 10 or 11, and nothing else.
 
 Windows may say "Windows protected your PC", because the game is not signed.
 If you trust whoever sent it to you: More info, then Run anyway.

@@ -5,6 +5,7 @@ mod assets;
 mod audio;
 mod canvas;
 mod headless;
+mod icon;
 mod save;
 mod scene;
 mod sprites;
@@ -43,6 +44,9 @@ enum Command {
         #[arg(long, default_value_t = 500)]
         runs: u64,
     },
+    /// Write the goose as a Windows icon file.
+    #[command(hide = true)]
+    Icon { file: PathBuf },
     /// Run without a window, for tests and agents.
     Headless {
         /// For example "space s*2 d*12 e tab click:300,120 back"
@@ -109,6 +113,10 @@ fn start() -> anyhow::Result<()> {
         if hash {
             println!("{:016x}", app.world.state_hash());
         }
+        return Ok(());
+    }
+    if let Some(Command::Icon { file }) = cli.command {
+        std::fs::write(file, icon::ico(sprites::Sheet::load()?.get("goose"))?)?;
         return Ok(());
     }
     if let Some(Command::Sim { runs }) = cli.command {
@@ -197,6 +205,7 @@ fn run(mut app: App, audio: Option<Audio>) -> anyhow::Result<()> {
     };
     let (w, h) = (canvas::W as usize, canvas::H as usize);
     let mut window = Window::new("Compile Error: Inheritance", w, h, options)?;
+    icon::show(&mut window);
     window.set_target_fps(60);
     let mut view = View::new(&app)?;
     let mut next = Instant::now();

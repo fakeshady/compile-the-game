@@ -1,4 +1,5 @@
-# Builds dist\compile-error-inheritance-windows.zip: one exe that needs nothing installed.
+# Builds the zip and the installer in dist. The game is one exe that needs nothing installed.
+# The installer needs Inno Setup 6. Without it, only the zip is made.
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 
@@ -11,10 +12,10 @@ cargo build --release --locked -p ce-game --features package --target-dir target
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
 $env:CARGO_ENCODED_RUSTFLAGS = $null
 $bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\target\package\release\ce-game.exe"))
-if ($bytes.Contains($env:USERPROFILE)) { throw 'The exe still contains your user folder.' }
-
-$bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\target\package\release\ce-game.exe"))
 if ($bytes.Contains($env:USERPROFILE)) { throw 'The exe contains your user folder. Not packaging it.' }
+if (-not (Get-Item target\package\release\ce-game.exe).VersionInfo.ProductName) {
+    throw 'The exe has no icon or version details. Is the Windows SDK installed?'
+}
 
 $name = 'compile-error-inheritance'
 $out = "target\package\$name"
@@ -35,4 +36,16 @@ foreach ($p in $meta.packages | Where-Object { $_.source } | Sort-Object name) {
 [IO.File]::WriteAllText("$PWD\$out\THIRD-PARTY.txt", $notices.ToString())
 
 Compress-Archive $out "dist\$name-windows.zip" -Force
-Get-Item "dist\$name-windows.zip" | Select-Object FullName, Length
+$made = @("dist\$name-windows.zip")
+
+$iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($iscc) {
+    $version = ($meta.packages | Where-Object { $_.name -eq 'ce-game' }).version
+    & $iscc /Qp "/DAppVersion=$version" "/DSource=$PWD\$out" tools\installer.iss
+    if ($LASTEXITCODE -ne 0) { throw 'The installer could not be built.' }
+    $made += 'dist\Compile-Error-Inheritance-Setup.exe'
+} else {
+    Write-Warning 'Inno Setup 6 was not found, so only the zip was made.'
+}
+$made | ForEach-Object { Get-FileHash $_ -Algorithm SHA256 } | Format-List Path, Hash

@@ -33,7 +33,12 @@ All six zones, eleven quests and four endings are playable. The game saves when 
 powershell -ExecutionPolicy Bypass -File tools\package.ps1
 ```
 
-This makes `dist\compile-error-inheritance-windows.zip`. It runs on 64-bit Windows with nothing installed.
+This makes two files in `dist`. Send either one:
+
+- `Compile-Error-Inheritance-Setup.exe`, a normal installer. It needs no administrator rights. Making it needs [Inno Setup 6](https://jrsoftware.org/isinfo.php).
+- `compile-error-inheritance-windows.zip`, to unzip and play.
+
+Both need 64-bit Windows 10 or 11.
 
 ## For developers
 
