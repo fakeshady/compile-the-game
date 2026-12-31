@@ -42,7 +42,7 @@ Both need 64-bit Windows 10 or 11.
 
 ## For developers
 
-Start with `AGENTS.md`. To see the game without opening a window:
+To see the game without opening a window:
 
 ```text
 cargo run -p ce-game -- headless --keys "space down*2 right*4" --png shot.png
